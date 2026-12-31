@@ -468,8 +468,9 @@ struct CeRuntime {
     st_idx = (pipe == 1) ? 2u : 4u;
     const auto &rx = layout.rings[rx_idx];
     const auto &st = layout.rings[st_idx];
+    const uint32_t producer =
+        *reinterpret_cast<const volatile uint32_t *>(arena.cpu + st.writeback);
     std::atomic_thread_fence(std::memory_order_acquire);
-    const uint32_t producer = get32_le(arena.cpu + st.writeback);
     const WcnResult rc = WcnCePollRx(&rx, &st, arena.cpu, producer, &len, &pkt);
     if (rc == WcnInvalid && log && *log && rx_invalid_logged < 8u) {
       ++rx_invalid_logged;
