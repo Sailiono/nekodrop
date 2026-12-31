@@ -106,11 +106,41 @@ struct VdevRecoveryState {
 
   void reset(uint64_t now_ms);
   void note_rx(uint64_t rx_total, uint64_t now_ms, uint32_t &dp_noack_streak);
+  void note_suspended_interval(uint64_t duration_ms);
   void note_fw_fault(std::string reason);
   void clear_pending();
   void on_clean_rebuild(uint64_t now_ms, bool count_deaf_recover);
   VdevRecoveryAction evaluate(uint64_t now_ms, uint32_t dp_noack_streak, bool &is_fw_fault_out,
                               std::string &why_out) const;
+};
+
+/* Testable burst-MCC vdev=0 suspend/peek & idle discovery PSF pacing state machine. */
+struct BurstMccPolicy {
+  static constexpr uint64_t kPeekIntervalMs = 15000u;
+  static constexpr uint64_t kPeekHardMaxMs = 17000u;
+  static constexpr uint64_t kPeekWindowMs = 1500u;
+  static constexpr uint64_t kPeekPeerExtendMs = 4500u;
+  static constexpr uint64_t kIdlePsfPaceMs = 500u; /* 2 Hz while awake during Wi-Fi bursts */
+
+  uint64_t suspended_since_ms = 0u;
+  uint64_t resume_until_ms = 0u;
+  uint64_t last_psf_tx_ms = 0u;
+  bool in_peek_window = false;
+  bool peek_psf_sent = false;
+  bool peek_extended = false;
+
+  void on_suspend(uint64_t now_ms);
+  uint64_t on_resume(uint64_t now_ms, bool is_peek);
+  bool should_peek(uint64_t now_ms, uint32_t dp_inflight) const;
+  bool can_suspend(uint64_t now_ms) const;
+  bool peek_discovery_active(uint64_t now_ms) const {
+    return in_peek_window && peek_extended && now_ms < resume_until_ms;
+  }
+  bool should_pace_bcast_tx(bool is_awdl_action, bool vdev_suspended, bool mcc_active,
+                            bool wifi_burst_now, bool awdl_data_busy, bool has_ready_peer,
+                            uint64_t now_ms) const;
+  void note_psf_sent(uint64_t now_ms);
+  void note_peek_peer_action(uint64_t now_ms);
 };
 
 struct PendingRxBaEntry {

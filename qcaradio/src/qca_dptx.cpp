@@ -470,7 +470,8 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
   const bool use_ht = spec.ht;
   const bool use_vht = spec.ht && spec.vht && spec.is_5ghz;
   const bool use_he = spec.ht && spec.he;
-  const bool use_160 = (use_vht || use_he) && spec.is_5ghz && spec.width_mhz >= 160u;
+  const bool use_160 = (use_vht || use_he) && spec.is_5ghz && spec.width_mhz >= 160u &&
+                       (!use_he || (spec.he_phy[0] & 0x08u) != 0u);
   uint32_t nss = (use_ht && spec.mimo_2ss) ? 2u : 1u;
   uint32_t he_mcs_map = 0xFFFFu;
   uint32_t he_mcs160_map = 0xFFFFu;
@@ -592,7 +593,9 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
     put32_at(out + 48u, rc);
     put32_at(out + 52u, nss);
     if (use_vht) {
-      put32_at(out + 56u, spec.vht_cap ? spec.vht_cap : kVhtCapSgi80LdpcAmpdu7);
+      uint32_t vht_cap = spec.vht_cap ? spec.vht_cap : kVhtCapSgi80LdpcAmpdu7;
+      if (!use_160) vht_cap &= ~0x0Cu; /* clear VHT 160/80+80 width bits when <=80 MHz */
+      put32_at(out + 56u, vht_cap);
     }
     put32_at(out + 60u, phy_mode);
   } else {
@@ -646,6 +649,8 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
                              (static_cast<uint32_t>(spec.he_mac[5]) << 8);
     uint8_t phy12[12] = {};
     std::memcpy(phy12, spec.he_phy.data(), 11u);
+    if (!use_160) phy12[0] &= static_cast<uint8_t>(~0x18u);
+    if (spec.width_mhz < 40u) phy12[0] &= static_cast<uint8_t>(~0x06u);
     put32_at(out + 124u, he_mac0);
     put32_at(out + 128u, spec.he_op_params & 0x00FFFFFFu);
     put32_at(out + 132u, get32(phy12 + 0u));

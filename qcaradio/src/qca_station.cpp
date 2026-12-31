@@ -107,6 +107,92 @@ std::string mac_str(const std::array<uint8_t, 6> &m) {
   return b;
 }
 
+void decode_started_phy_mode(uint32_t phy_mode, uint32_t &width_out, bool &ht_out, bool &vht_out,
+                             bool &he_out) {
+  switch (phy_mode) {
+    case kMode11axHe160:
+      width_out = 160u;
+      ht_out = true;
+      vht_out = true;
+      he_out = true;
+      return;
+    case kMode11axHe80:
+      width_out = 80u;
+      ht_out = true;
+      vht_out = true;
+      he_out = true;
+      return;
+    case kMode11axHe40:
+      width_out = 40u;
+      ht_out = true;
+      vht_out = true;
+      he_out = true;
+      return;
+    case kMode11axHe20:
+      width_out = 20u;
+      ht_out = true;
+      vht_out = true;
+      he_out = true;
+      return;
+    case kMode11axHe40_2g:
+      width_out = 40u;
+      ht_out = true;
+      vht_out = false;
+      he_out = true;
+      return;
+    case kMode11axHe20_2g:
+      width_out = 20u;
+      ht_out = true;
+      vht_out = false;
+      he_out = true;
+      return;
+    case kMode11acVht160:
+      width_out = 160u;
+      ht_out = true;
+      vht_out = true;
+      he_out = false;
+      return;
+    case kMode11acVht80:
+      width_out = 80u;
+      ht_out = true;
+      vht_out = true;
+      he_out = false;
+      return;
+    case kMode11acVht40:
+      width_out = 40u;
+      ht_out = true;
+      vht_out = true;
+      he_out = false;
+      return;
+    case kMode11acVht20:
+      width_out = 20u;
+      ht_out = true;
+      vht_out = true;
+      he_out = false;
+      return;
+    case kMode11naHt40:
+    case kMode11ngHt40:
+      width_out = 40u;
+      ht_out = true;
+      vht_out = false;
+      he_out = false;
+      return;
+    case kMode11naHt20:
+    case kMode11ngHt20:
+      width_out = 20u;
+      ht_out = true;
+      vht_out = false;
+      he_out = false;
+      return;
+    default:
+      width_out = 20u;
+      ht_out = false;
+      vht_out = false;
+      he_out = false;
+      return;
+  }
+}
+
 } // namespace
 
 bool map_rsn_cipher_wcn7850(sta_rsn::Pairwise suite, uint32_t &wmi_cipher_out,
@@ -325,6 +411,13 @@ void QcaStation::on_tx_done(bool acked, uint32_t /*tqm_reason*/, uint32_t rate_s
   if (acked) ++_stats.tx_acked;
   else ++_stats.tx_failed;
   if (rate_stats != 0u) _stats.last_tx_rate = rate_stats;
+}
+
+uint32_t QcaStation::effective_width_mhz() const {
+  uint32_t w = 20u;
+  bool ht = false, vht = false, he = false;
+  decode_started_phy_mode(_started_phy_mode, w, ht, vht, he);
+  return w;
 }
 
 bool QcaStation::prepare_rx(const qca::RxFrame &rf, ::RxFrame &out) {
@@ -653,26 +746,34 @@ bool QcaStation::sta_join(const StaParams &p) {
 }
 
 bool QcaStation::send_peer_assoc(bool new_assoc) {
+  uint32_t eff_width = 20u;
+  bool eff_ht = false, eff_vht = false, eff_he = false;
+  decode_started_phy_mode(_started_phy_mode, eff_width, eff_ht, eff_vht, eff_he);
+
   StaPeerAssocSpec spec{};
   spec.is_5ghz = (_freq_mhz >= 3000u);
   spec.new_assoc = new_assoc;
   spec.assoc_id = _aid ? _aid : 1u;
-  spec.width_mhz = _params.width ? _params.width : 20u;
-  spec.ht = _params.ht;
-  spec.vht = _params.vht && spec.is_5ghz;
+  spec.width_mhz = eff_width;
+  spec.ht = _params.ht && eff_ht;
+  spec.vht = _params.vht && spec.is_5ghz && eff_vht;
   spec.mimo_2ss = _params.mimo;
   spec.pmf = _mfp;
   spec.need_ptk_4_way = _need_ptk_4_way;
   spec.need_gtk_2_way = _need_gtk_2_way;
   spec.ht_cap = _params.ap_ht_cap;
+  if (eff_width < 40u) spec.ht_cap &= static_cast<uint16_t>(~0x0002u);
   spec.vht_cap = _params.ap_vht_cap;
+  if (eff_width < 160u) spec.vht_cap &= ~0x0Cu; /* clear VHT 160/80+80 width bits */
   spec.vht_rx_mcs = _params.ap_vht_mcs;
-  spec.he = _params.he && _params.ap_he.usable();
+  spec.he = _params.he && _params.ap_he.usable() && eff_he;
   if (spec.he) {
     std::memcpy(spec.he_mac.data(), _params.ap_he.mac, 6u);
     std::memcpy(spec.he_phy.data(), _params.ap_he.phy, 11u);
+    if (eff_width < 160u) spec.he_phy[0] &= static_cast<uint8_t>(~0x18u);
+    if (eff_width < 40u) spec.he_phy[0] &= static_cast<uint8_t>(~0x06u);
     spec.he_rx_mcs80 = _params.ap_he.rx_mcs80;
-    spec.he_rx_mcs160 = _params.ap_he.rx_mcs160;
+    spec.he_rx_mcs160 = (eff_width >= 160u) ? _params.ap_he.rx_mcs160 : 0xFFFFu;
     spec.he_op_params = _params.ap_he.op_params;
     spec.he_ppe_len = std::min<uint8_t>(_params.ap_he.ppe_len, 25u);
     if (spec.he_ppe_len > 0u) {
@@ -700,28 +801,49 @@ bool QcaStation::sta_associated(uint16_t aid, uint8_t dtim_period) {
   /* Upgrade STA VDEV channel bandwidth/mode (HT40 / VHT / HE) if association agreed higher. */
   const bool use_he = _params.ht && _params.he && _params.ap_he.usable();
   const uint32_t he_ops = use_he ? _params.ap_he.op_params : 0u;
+  const uint32_t nss = (_params.ht && _params.mimo) ? 2u : 1u;
+  auto try_vdev_restart = [&](uint32_t mode, uint16_t cf1, const char *tag) -> bool {
+    uint8_t vbuf[160] = {};
+    const uint32_t slen = build_wmi_vdev_start(vbuf, sizeof(vbuf), kStaVdevId, _freq_mhz,
+                                               mode, false, nss, nss, cf1, false, he_ops);
+    _vdev_start_resp = false;
+    _vdev_start_status = 0xFFFFFFFFu;
+    if (slen == 0u || !_ctx.send_wmi(kWmiCmdVdevRestart, vbuf, slen, tag)) return false;
+    poll_until(_vdev_start_resp, 2000u);
+    if (_vdev_start_resp && _vdev_start_status == 0u) {
+      _started_phy_mode = mode;
+      _started_cf1 = cf1;
+      return true;
+    }
+    return false;
+  };
   uint32_t want_mode = _started_phy_mode;
   uint16_t want_cf1 = _started_cf1;
   choose_phy_mode(_freq_mhz, want_mode, want_cf1);
   if (want_mode != _started_phy_mode || want_cf1 != _started_cf1) {
-    uint8_t vbuf[160] = {};
-    const uint32_t nss = (_params.ht && _params.mimo) ? 2u : 1u;
-    const uint32_t slen = build_wmi_vdev_start(vbuf, sizeof(vbuf), kStaVdevId, _freq_mhz,
-                                               want_mode, false, nss, nss, want_cf1, false,
-                                               he_ops);
-    _vdev_start_resp = false;
-    _vdev_start_status = 0xFFFFFFFFu;
-    if (slen > 0u && _ctx.send_wmi(kWmiCmdVdevRestart, vbuf, slen, "VDEV_RESTART(sta-bw)")) {
-      poll_until(_vdev_start_resp, 2000u);
-      if (_vdev_start_resp && _vdev_start_status == 0u) {
-        _started_phy_mode = want_mode;
-        _started_cf1 = want_cf1;
-      } else {
+    if (!try_vdev_restart(want_mode, want_cf1, "VDEV_RESTART(sta-bw)")) {
+      bool fell_back = false;
+      if (want_mode == kMode11axHe160 || want_mode == kMode11acVht160) {
+        const uint16_t fb_cf1 = vht80_center_freq_mhz(_freq_mhz);
+        const uint32_t fb_mode =
+            (want_mode == kMode11axHe160) ? kMode11axHe80 : kMode11acVht80;
+        if (fb_cf1 != 0u &&
+            try_vdev_restart(fb_mode, fb_cf1, "VDEV_RESTART(sta-bw80-fallback)")) {
+          fell_back = true;
+          log_msg("radio: sta: 160 MHz restart declined; fell back cleanly to 80 MHz");
+        }
+      }
+      if (!fell_back) {
         log_msg("radio: sta: VDEV_RESTART width upgrade status=" +
                 std::to_string(_vdev_start_status) + "; staying on initial width");
       }
     }
   }
+
+  uint32_t eff_width = 20u;
+  bool eff_ht = false, eff_vht = false, eff_he = false;
+  decode_started_phy_mode(_started_phy_mode, eff_width, eff_ht, eff_vht, eff_he);
+  const bool peer_he = use_he && eff_he;
 
   send_vdev_param(kVdevParamBeaconInterval, _params.beacon_int ? _params.beacon_int : 100u,
                   "VDEV_PARAM(sta BCN_INT)");
@@ -749,11 +871,11 @@ bool QcaStation::sta_associated(uint16_t aid, uint8_t dtim_period) {
     _ctx.send_wmi(kWmiCmdVdevSetWmmParams, wmm, wlen, "VDEV_SET_WMM_PARAMS(sta)");
   }
   send_vdev_param(kVdevParamBaMode, 3u /* 256 */, "VDEV_PARAM(sta BA_MODE=256)");
-  if (use_he && he_ops != 0u) {
+  if (peer_he && he_ops != 0u) {
     send_vdev_param(kVdevParamHeOps031, he_ops, "VDEV_PARAM(sta HEOPS_0_31)");
   }
   send_vdev_param(kVdevParamAmpduPerAc, 0xFu, "VDEV_PARAM(sta AMPDU_PER_AC)");
-  const uint32_t aggr_sz = use_he ? 256u : 64u;
+  const uint32_t aggr_sz = peer_he ? 256u : 64u;
   {
     uint8_t cbuf[20] = {};
     const uint32_t clen = build_wmi_vdev_set_custom_aggr_size(cbuf, kStaVdevId, aggr_sz, aggr_sz, 0u);
@@ -779,9 +901,9 @@ bool QcaStation::sta_associated(uint16_t aid, uint8_t dtim_period) {
                 "radio: sta: associated vdev=1 aid=%u dtim=%u freq=%u cf1=%u mode=%u width=%u "
                 "ht=%d vht=%d he=%d mimo=%d color=%u aggr=%u mcc=%s",
                 _aid, dtim_period, _freq_mhz, _started_cf1 ? _started_cf1 : _freq_mhz,
-                _started_phy_mode, _params.width, _params.ht ? 1 : 0, _params.vht ? 1 : 0,
-                use_he ? 1 : 0, _params.mimo ? 1 : 0,
-                use_he ? static_cast<unsigned>(_params.ap_he.bss_color()) : 0u, aggr_sz,
+                _started_phy_mode, eff_width, (_params.ht && eff_ht) ? 1 : 0,
+                (_params.vht && eff_vht) ? 1 : 0, peer_he ? 1 : 0, _params.mimo ? 1 : 0,
+                peer_he ? static_cast<unsigned>(_params.ap_he.bss_color()) : 0u, aggr_sz,
                 _mcc_active ? (std::to_string(_mcc_sta_quota) + "/" +
                                std::to_string(100u - _mcc_sta_quota)).c_str()
                             : "none");
@@ -857,10 +979,16 @@ void QcaStation::set_mcc_priority(MccPriority prio) {
 }
 
 bool QcaStation::sta_set_mfp(bool on) {
+  const bool changed = (_mfp != on);
   _mfp = on;
   if (on && _associated && _vdev_up) {
-    /* WifiStation enables PMF right after sta_associated(); update peer flags with WMI_PEER_PMF. */
-    if (!send_peer_assoc(false)) {
+    if (!changed) {
+      log_msg("radio: sta: PMF already enabled on initial PEER_ASSOC");
+      return true;
+    }
+    /* WifiStation enabled PMF after sta_associated(); keep WMI_PEER_AUTH withheld
+     * if PTK has not been installed yet. */
+    if (!send_peer_assoc(!_peer_authorized)) {
       log_msg("radio: sta: PEER_ASSOC(PMF) update timed out; continuing");
     } else {
       log_msg("radio: sta: PMF enabled on AP peer");
@@ -1017,6 +1145,7 @@ int QcaStation::sta_transmit_batched(const uint8_t *frame, size_t len, const TxR
       if (sub == 0x00u || sub == 0x20u) {
         _need_ptk_4_way = false;
         _need_gtk_2_way = false;
+        _mfp = false;
         size_t off = (sub == 0x20u) ? 34u : 28u;
         while (off + 2u <= len) {
           const uint8_t id = frame[off];
@@ -1024,6 +1153,25 @@ int QcaStation::sta_transmit_batched(const uint8_t *frame, size_t len, const TxR
           if (off + 2u + ilen > len) break;
           if (id == 48u /* RSN */) {
             _need_ptk_4_way = true;
+            /* Parse RSN Capabilities (MFPR=0x40 / MFPC=0x80) so initial PEER_ASSOC before
+             * VDEV_UP carries WMI_PEER_PMF (matching ath12k) without a post-UP update. */
+            const uint8_t *v = frame + off + 2u;
+            size_t pos = 6u; /* version(2) + group cipher(4) */
+            if (pos + 2u <= ilen) {
+              const uint16_t pw_cnt =
+                  static_cast<uint16_t>(v[pos] | (static_cast<uint16_t>(v[pos + 1u]) << 8));
+              pos += 2u + 4u * static_cast<size_t>(pw_cnt);
+              if (pos + 2u <= ilen) {
+                const uint16_t akm_cnt =
+                    static_cast<uint16_t>(v[pos] | (static_cast<uint16_t>(v[pos + 1u]) << 8));
+                pos += 2u + 4u * static_cast<size_t>(akm_cnt);
+                if (pos + 2u <= ilen) {
+                  const uint16_t rsn_caps =
+                      static_cast<uint16_t>(v[pos] | (static_cast<uint16_t>(v[pos + 1u]) << 8));
+                  if ((rsn_caps & 0x00C0u) != 0u) _mfp = true;
+                }
+              }
+            }
           } else if (id == 221u && ilen >= 4u && frame[off + 2u] == 0x00u &&
                      frame[off + 3u] == 0x50u && frame[off + 4u] == 0xF2u &&
                      frame[off + 5u] == 0x01u) {
@@ -1033,7 +1181,8 @@ int QcaStation::sta_transmit_batched(const uint8_t *frame, size_t len, const TxR
           off += 2u + ilen;
         }
         log_msg("radio: sta: assoc-req security ptk4=" + std::to_string(_need_ptk_4_way ? 1 : 0) +
-                " gtk2=" + std::to_string(_need_gtk_2_way ? 1 : 0));
+                " gtk2=" + std::to_string(_need_gtk_2_way ? 1 : 0) +
+                " pmf=" + std::to_string(_mfp ? 1 : 0));
       }
     }
     std::span<const uint8_t> tx_span(frame, len);

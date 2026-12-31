@@ -61,6 +61,9 @@ public:
   bool active() const { return _active; }
   bool associated() const { return _associated; }
   uint16_t freq_mhz() const { return _freq_mhz; }
+  uint32_t started_phy_mode() const { return _started_phy_mode; }
+  uint16_t started_cf1() const { return _started_cf1; }
+  uint32_t effective_width_mhz() const;
   uint16_t peer_id() const { return _peer_id; }
   bool mcc_active() const { return _mcc_active; }
   uint32_t mcc_sta_quota() const { return _mcc_sta_quota; }
