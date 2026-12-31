@@ -56,7 +56,7 @@ constexpr uint32_t kVdevParamAmpduPerAc = 0x63u;
 constexpr uint32_t kVdevParamBaMode = 0x7Eu;
 constexpr uint32_t kVdevParamHeOps031 = 0x8003u;
 
-constexpr uint32_t kMccIdleStaQuotaPct = 80u;
+constexpr uint32_t kMccIdleStaQuotaPct = 80u; /* WMI_MCC_MAX_CHANNEL_QUOTA */
 constexpr uint32_t kMccBusyStaQuotaPct = 50u;
 constexpr uint32_t kMccStaLatencyMs = 30u; /* WMI_MCC_MIN_NON_ZERO_CHANNEL_LATENCY */
 

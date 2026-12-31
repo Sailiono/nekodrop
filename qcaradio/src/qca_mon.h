@@ -268,6 +268,14 @@ public:
                           std::string &error, const LogFn &log = {});
   bool change_channel(PostReadyContext &ctx, uint16_t channel, std::string &error,
                       const LogFn &log = {});
+  /* Temporarily stop vdev=0 (VDEV_DOWN + VDEV_STOP) during sustained heavy 5G+5G
+   * MCC Wi-Fi bursts so firmware grants 100% single-channel airtime to STA vdev=1,
+   * and restore vdev=0 (VDEV_START + PEER_ASSOC + VDEV_UP) on burst end or AWDL need. */
+  bool suspend_vdev(PostReadyContext &ctx, const RxFrameFn &on_frame = {},
+                    const LogFn &log = {});
+  bool resume_vdev(PostReadyContext &ctx, const RxFrameFn &on_frame = {},
+                   const LogFn &log = {});
+  bool vdev_suspended() const { return _vdev_suspended; }
   bool set_hw_mode(PostReadyContext &ctx, uint32_t hw_mode_id, const LogFn &log = {});
   uint32_t active_hw_mode() const { return _active_hw_mode; }
   bool set_mgmt_rate(PostReadyContext &ctx, uint32_t mbps, const LogFn &log = {});
@@ -295,6 +303,7 @@ public:
   uint32_t mgmt_inflight() const { return _mgmt_inflight; }
   uint32_t oldest_mgmt_inflight_age_ms(uint64_t now_ms) const;
   uint32_t poll(PostReadyContext &ctx, const RxFrameFn &on_frame, const LogFn &log = {});
+  void flush_rx_shadow(PostReadyContext &ctx);
   void teardown(PostReadyContext &ctx, const LogFn &log = {});
 
   uint32_t rx_nbufs() const { return _rx_nbufs; }
@@ -342,6 +351,9 @@ private:
   bool _self_peer_created = false;
   bool _vdev_started = false;
   bool _vdev_up = false;
+  bool _vdev_suspended = false;
+  bool _enable_tdls = false;
+  uint32_t _sta_bcn_tu = 100u;
   MonVdevType _vdev_type = MonVdevType::Monitor;
   std::array<uint8_t, 6> _vdev_mac{};
   std::array<uint8_t, 6> _bssid{};
@@ -380,6 +392,18 @@ private:
   uint32_t _logged_wbm_frames = 0;
   uint32_t _logged_reo_frames = 0;
   uint32_t _logged_reo_exc = 0;
+  uint32_t _reo_tp_pending[9]{};
+  uint64_t _reo_tp_flush_ms[9]{};
+  struct AmsduMpduState {
+    bool active = false;
+    bool hw_decrypted = false;
+    uint8_t encrypt_type = 7u;
+    uint16_t peer_id = 0xFFFFu;
+    uint16_t freq_mhz = 0u;
+    uint32_t rate_n_flags = 0u;
+    std::array<uint8_t, 8> crypto_hdr{};
+  };
+  AmsduMpduState _reo_mpdu[9]{};
   RxProbeStats _stats{};
   std::vector<uint8_t> _rebuilt_scratch;
   std::vector<std::array<uint8_t, 6>> _seen_bssids;

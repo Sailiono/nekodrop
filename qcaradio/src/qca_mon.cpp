@@ -1545,7 +1545,7 @@ uint32_t QcaMonSession::poll_reo_dst(PostReadyContext &ctx, const RxFrameFn &on_
     const uint32_t words = s->entry_dw * s->nent;
     const uint32_t hp = *ctx.dp.rdp_slot(s->ring_id) % words;
     uint32_t refilled = 0, returned = 0, ring_proc = 0;
-    int budget = 512;
+    int budget = 1024;
     while (s->tp != hp && budget-- > 0) {
       ++ring_proc;
       const uint8_t *d = s->buf.cpu + static_cast<size_t>(s->tp) * 4u;
@@ -1649,11 +1649,41 @@ uint32_t QcaMonSession::poll_reo_dst(PostReadyContext &ctx, const RxFrameFn &on_
         if (idx < _rx_nbufs) {
           const uint8_t *buf = _rx_data_buf.cpu + static_cast<size_t>(idx) * kRxBufBytes;
           const uint64_t buf_pa = _rx_data_buf.pa + static_cast<uint64_t>(idx) * kRxBufBytes;
-          const bool cont = (get32(d + 16u) & (1u << 2)) != 0u;
+          const uint32_t msdu_info = get32(d + 16u);
+          const bool first_msdu = (msdu_info & 1u) != 0u;
+          const bool last_msdu = (msdu_info & 2u) != 0u;
+          const bool cont = (msdu_info & (1u << 2)) != 0u;
+          AmsduMpduState &mpdu = _reo_mpdu[rid];
           if (!cont && push_reason == 1u) {
             RxDescMeta meta{};
             if (decode_rx_desc_frame_ex(std::span<const uint8_t>(buf, kRxBufBytes), true, rebuilt,
                                         meta)) {
+              /* Propagate MPDU-level rx_mpdu_start crypto & rate metadata from first_msdu
+               * across continuation subframes of a hardware-deaggregated A-MSDU (matching
+               * Linux ath12k dp_rx.c: rx_mpdu_start is populated only on first_msdu). */
+              if (first_msdu) {
+                if (!last_msdu) {
+                  mpdu.active = true;
+                  mpdu.hw_decrypted = meta.hw_decrypted;
+                  mpdu.encrypt_type = meta.encrypt_type;
+                  mpdu.peer_id = meta.peer_id;
+                  mpdu.freq_mhz = meta.freq_mhz;
+                  mpdu.rate_n_flags = meta.rate_n_flags;
+                  mpdu.crypto_hdr = meta.crypto_hdr;
+                } else {
+                  mpdu.active = false;
+                }
+              } else if (mpdu.active) {
+                if (!meta.freq_mhz) meta.freq_mhz = mpdu.freq_mhz;
+                if (!meta.rate_n_flags) meta.rate_n_flags = mpdu.rate_n_flags;
+                if (meta.peer_id == 0xFFFFu || meta.peer_id == 0u) meta.peer_id = mpdu.peer_id;
+                if (mpdu.hw_decrypted && !meta.decrypt_err && !meta.hw_decrypted) {
+                  meta.hw_decrypted = true;
+                  meta.encrypt_type = mpdu.encrypt_type;
+                  meta.crypto_hdr = mpdu.crypto_hdr;
+                }
+                if (last_msdu) mpdu.active = false;
+              }
               ++_stats.reo_frames;
               RxFrame rf{rebuilt, meta.freq_mhz ? meta.freq_mhz : _cur_freq, 0, meta.decap,
                          RxFrameSource::ReoDst, meta.hw_decrypted, meta.encrypt_type,
@@ -1671,21 +1701,29 @@ uint32_t QcaMonSession::poll_reo_dst(PostReadyContext &ctx, const RxFrameFn &on_
               }
               if (on_frame) on_frame(rf);
             } else {
+              if (last_msdu) mpdu.active = false;
               ++_stats.trunc_frames;
               if (log && _logged_reo_frames < 5u) {
                 ++_logged_reo_frames;
-                char rb[144];
+                char rb[160];
                 std::snprintf(rb, sizeof(rb),
-                              "  reo-skip[r%u]: decap=%u mlen=%u l3pad=%u push=%u err=%u",
-                              rid, static_cast<unsigned>((get32(buf + 84u) >> 8) & 0x03u),
+                              "  reo-skip[r%u]: f=%d l=%d decap=%u mlen=%u l3pad=%u push=%u err=%u",
+                              rid, first_msdu ? 1 : 0, last_msdu ? 1 : 0,
+                              static_cast<unsigned>((get32(buf + 84u) >> 8) & 0x03u),
                               get32(buf + 80u) & 0x3FFFu, (get16(buf + 50u) & 0x0C00u) >> 10,
                               push_reason, err_code);
                 log(rb);
               }
             }
+          } else if (last_msdu) {
+            mpdu.active = false;
           }
           put_lring_buf(_lring[0], buf_pa, cookie, kRbmSw1Bm);
           ++refilled;
+          if ((refilled & 63u) == 0u) {
+            ctx.dma.barrier();
+            *wrp_slot(_lring[0].wrp_idx) = _lring[0].hp;
+          }
         } else {
           ++_stats.bad_cookie;
         }
@@ -1701,10 +1739,32 @@ uint32_t QcaMonSession::poll_reo_dst(PostReadyContext &ctx, const RxFrameFn &on_
     }
     if (ring_proc > 0u) {
       processed += ring_proc;
-      ctx.bus.write32(DpRuntime::kHalShadowBase + 4u * s->shadow, s->tp);
+      _reo_tp_pending[rid] += ring_proc;
+    }
+    if (_reo_tp_pending[rid] > 0u) {
+      const uint32_t thresh = std::min<uint32_t>(64u, std::max<uint32_t>(1u, s->nent / 8u));
+      const uint64_t now_f = ctx.bus.now_ms();
+      if (_reo_tp_pending[rid] >= thresh || now_f > _reo_tp_flush_ms[rid]) {
+        ctx.bus.write32(DpRuntime::kHalShadowBase + 4u * s->shadow, s->tp);
+        _reo_tp_pending[rid] = 0u;
+        _reo_tp_flush_ms[rid] = now_f;
+      }
     }
   }
   return processed;
+}
+
+void QcaMonSession::flush_rx_shadow(PostReadyContext &ctx) {
+  const uint64_t now_f = ctx.bus.now_ms();
+  for (uint32_t rid = 0u; rid < 9u; ++rid) {
+    if (_reo_tp_pending[rid] == 0u) continue;
+    DpRing *s = ctx.dp.find_ring(rid);
+    if (s) {
+      ctx.bus.write32(DpRuntime::kHalShadowBase + 4u * s->shadow, s->tp);
+    }
+    _reo_tp_pending[rid] = 0u;
+    _reo_tp_flush_ms[rid] = now_f;
+  }
 }
 
 uint32_t QcaMonSession::poll_wbm_rxrel(PostReadyContext &ctx, const RxFrameFn &on_frame,
@@ -1904,6 +1964,9 @@ bool QcaMonSession::setup_vdev(PostReadyContext &ctx, uint16_t channel, MonVdevT
   _bssid = bssid;
   _send_bcn_tmpl = send_bcn_tmpl;
   _use_vht80 = use_vht80;
+  _enable_tdls = enable_tdls;
+  _sta_bcn_tu = sta_beacon_interval_tu ? sta_beacon_interval_tu : 100u;
+  _vdev_suspended = false;
   _vdev_fault = false;
   _vdev_fault_reason.clear();
   _logged_wmi_evs = 0u;
@@ -2254,6 +2317,118 @@ bool QcaMonSession::change_channel(PostReadyContext &ctx, uint16_t channel, std:
   return true;
 }
 
+bool QcaMonSession::suspend_vdev(PostReadyContext &ctx, const RxFrameFn &on_frame,
+                                 const LogFn &log) {
+  if (_vdev_suspended) return true;
+  if (_vdev_type != MonVdevType::Sta || !_vdev_up || !_vdev_started || _mgmt_inflight > 0u) {
+    return false;
+  }
+  uint8_t db[8] = {};
+  uint8_t *dp = db;
+  put32(dp, (0x5Eu << 16) | 4u); /* WMI_TAG_VDEV_DOWN_CMD */
+  put32(dp, 0u);
+  if (!ctx.send_wmi(kWmiCmdVdevDown, db, 8u, "VDEV_DOWN(mcc-suspend)")) {
+    return false;
+  }
+  _vdev_up = false;
+
+  uint8_t sb[8] = {};
+  uint8_t *sp = sb;
+  put32(sp, (0x5Du << 16) | 4u); /* WMI_TAG_VDEV_STOP_CMD */
+  put32(sp, 0u);
+  _vdev_stopped = false;
+  if (!ctx.send_wmi(kWmiCmdVdevStop, sb, 8u, "VDEV_STOP(mcc-suspend)")) {
+    return false;
+  }
+  poll_until(ctx, _vdev_stopped, 1000u, on_frame, log);
+  if (!_vdev_stopped || ctx.is_fw_crashed()) {
+    return false;
+  }
+  _vdev_started = false;
+  _vdev_suspended = true;
+  emit(log, "radio: mon: vdev=0 suspended (pure STA burst mode)");
+  return true;
+}
+
+bool QcaMonSession::resume_vdev(PostReadyContext &ctx, const RxFrameFn &on_frame,
+                                const LogFn &log) {
+  if (!_vdev_suspended) return true;
+  if (!_vdev_created || _cur_freq == 0u || ctx.is_fw_crashed()) return false;
+  const bool vht80 = _use_vht80 && _cur_freq >= 5000u;
+  const uint16_t cf1 = (_cur_freq >= 5000u && vht80) ? vht80_center_freq_mhz(_cur_freq) : 0u;
+  const uint32_t phy_mode = (_cur_freq < 3000u)
+                                ? kPhyMode11ngHt20
+                                : (cf1 != 0u ? kPhyMode11acVht80 : kPhyMode11naHt20);
+  uint8_t vbuf[160] = {};
+  const uint32_t slen =
+      build_wmi_vdev_start(vbuf, sizeof(vbuf), 0u, _cur_freq, phy_mode, false, 2u, 2u, cf1, false);
+  _vdev_start_resp = false;
+  _vdev_start_status = 0xFFFFFFFFu;
+  if (slen == 0u || !ctx.send_wmi(kWmiCmdVdevStart, vbuf, slen, "VDEV_START(mcc-resume)")) {
+    return false;
+  }
+  poll_until(ctx, _vdev_start_resp, 2000u, on_frame, log);
+  if (!_vdev_start_resp || _vdev_start_status != 0u || ctx.is_fw_crashed()) {
+    return false;
+  }
+  _vdev_started = true;
+
+  if (_self_peer_created) {
+    uint8_t abuf[320] = {};
+    const uint32_t alen = build_wmi_peer_assoc_ht20(abuf, sizeof(abuf), 0u, _bssid,
+                                                    _cur_freq >= 3000u, 1u, true, vht80);
+    _bss_assoc_conf = false;
+    if (alen > 0u && ctx.send_wmi(kWmiCmdPeerAssoc, abuf, alen, "PEER_ASSOC(mcc-resume)")) {
+      poll_until(ctx, _bss_assoc_conf, 1000u, on_frame, log);
+    }
+  }
+
+  uint8_t ubuf[40] = {};
+  const uint32_t ulen = build_wmi_vdev_up(ubuf, 0u, 1u, _bssid);
+  if (!ctx.send_wmi(kWmiCmdVdevUp, ubuf, ulen, "VDEV_UP(mcc-resume)")) {
+    return false;
+  }
+  _vdev_up = true;
+
+  if (_self_peer_created) {
+    uint8_t apbuf[24] = {};
+    uint8_t *p = apbuf;
+    put32(p, (kWmiTagPeerSetParam << 16) | 20u);
+    put32(p, 0u);
+    for (uint8_t b : _self_peer_mac) put8(p, b);
+    put16(p, 0u);
+    put32(p, kWmiPeerParamAuthorize);
+    put32(p, 1u);
+    ctx.send_wmi(kWmiCmdPeerSetParam, apbuf, 24u, "PEER_AUTHORIZE(mcc-resume)");
+  }
+  {
+    uint8_t ps[12] = {};
+    uint8_t *p = ps;
+    put32(p, (kWmiTagStaPowersaveMode << 16) | 8u);
+    put32(p, 0u);
+    put32(p, 0u); /* WMI_STA_PS_MODE_DISABLED */
+    ctx.send_wmi(kWmiCmdStaPowersaveMode, ps, 12u, "STA_POWERSAVE_MODE(mcc-resume)");
+  }
+  {
+    uint8_t bbuf[16] = {};
+    uint8_t *bp = bbuf;
+    put32(bp, (kWmiTagVdevSetParam << 16) | 12u);
+    put32(bp, 0u);
+    put32(bp, kWmiVdevParamBeaconInterval);
+    put32(bp, _sta_bcn_tu);
+    ctx.send_wmi(kWmiCmdVdevSetParam, bbuf, 16u, "VDEV_SET_PARAM(mcc-resume BCN_INT)");
+  }
+  if (_enable_tdls) {
+    uint8_t tbuf[68] = {};
+    const uint32_t tlen = build_wmi_tdls_set_state(tbuf, 0u, 1u /* PASSIVE */);
+    ctx.send_wmi(kWmiCmdTdlsSetState, tbuf, tlen, "TDLS_SET_STATE(mcc-resume)");
+  }
+  if (_mgmt_rate_mbps != 0u) set_mgmt_rate(ctx, _mgmt_rate_mbps, log);
+  _vdev_suspended = false;
+  emit(log, "radio: mon: vdev=0 resumed (MCC restored)");
+  return true;
+}
+
 bool QcaMonSession::set_mgmt_rate(PostReadyContext &ctx, uint32_t mbps, const LogFn &log) {
   if (!_vdev_up) return false;
   const uint32_t code = ofdm_rate_code(mbps);
@@ -2392,6 +2567,7 @@ bool QcaMonSession::send_mgmt_tx(PostReadyContext &ctx, std::span<const uint8_t>
 }
 
 void QcaMonSession::teardown(PostReadyContext &ctx, const LogFn &log) {
+  _vdev_suspended = false;
   if (_vdev_up) {
     uint8_t b[8] = {};
     uint8_t *p = b;

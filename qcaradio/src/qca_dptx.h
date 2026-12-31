@@ -5,6 +5,7 @@
 
 #include "qca_mon.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -222,7 +223,14 @@ public:
   void set_sta_tx_done_cb(std::function<void(bool acked, uint32_t tqm_reason, uint32_t rate_stats)> cb) {
     _sta_tx_done_cb = std::move(cb);
   }
-  bool has_tx_room() const { return _inited && _num_slots > 64u && _stats.inflight < (_num_slots - 64u); }
+  uint32_t sta_tx_room_slots() const {
+    if (!_inited || _num_slots <= 64u) return 0u;
+    const uint32_t cap = std::min<uint32_t>(_num_slots - 64u, 512u);
+    return _stats.inflight < cap ? (cap - _stats.inflight) : 0u;
+  }
+  bool has_tx_room() const { return sta_tx_room_slots() > 0u; }
+  void set_doorbell_coalesce(bool on) { _coalesce_doorbell = on; }
+  uint32_t pending_doorbell() const { return _pending_doorbell; }
   DpSubmitResult submit_vdev_frame(PostReadyContext &ctx, uint32_t vdev_id, uint8_t bank_id,
                                    uint16_t ast_hash, std::span<const uint8_t> dot11_frame,
                                    uint64_t now_ms, std::string &error, const LogFn &log = {},
@@ -244,7 +252,8 @@ public:
                            const LogFn &log = {});
   bool submit(PostReadyContext &ctx, std::span<const uint8_t> dot11_frame, uint8_t retries,
               uint64_t first_ms, uint64_t now_ms, std::string &error, const LogFn &log = {});
-  void flush_doorbell(PostReadyContext &ctx);
+  void flush_doorbell(PostReadyContext &ctx, bool force = false);
+  void flush_comp_shadow(PostReadyContext &ctx);
   uint32_t poll_completions(PostReadyContext &ctx, const DpTxDoneFn &on_done,
                             const LogFn &log = {});
   bool setup_rx_ba_tid_step(PostReadyContext &ctx, const std::array<uint8_t, 6> &peer_mac,
@@ -342,6 +351,10 @@ private:
   std::vector<uint8_t> _xform_scratch;
   uint32_t _cur = 0;
   uint32_t _pending_doorbell = 0;
+  bool _coalesce_doorbell = false;
+  uint64_t _last_tcl_flush_us = 0;
+  uint32_t _comp_tp_pending = 0;
+  uint64_t _comp_tp_flush_ms = 0;
 
   std::array<PeerEntry, kMaxPeers> _peers{};
   uint64_t _next_peer_gen = 1;

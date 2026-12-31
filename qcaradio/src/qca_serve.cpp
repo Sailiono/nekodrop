@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -716,6 +717,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   WifiStation::State published_wifi = WifiStation::State::Idle;
   uint64_t wifi_running_since_us = 0u;
   std::mutex tap_tx_mu;
+  std::condition_variable tap_tx_space_cv;
   std::deque<std::vector<uint8_t>> tap_tx_q;
   std::vector<std::vector<uint8_t>> tap_tx_free;
   HANDLE tap_tx_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -746,6 +748,16 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
         std::vector<uint8_t> eth;
         eth.reserve(2048u);
         while (!stopping()) {
+          {
+            std::unique_lock<std::mutex> lk(tap_tx_mu);
+            if (tap_tx_q.size() >= 512u) {
+              /* Apply clean backpressure to tap-windows6 without dropping into
+               * _tx_wait overflow or paying 15.6 ms Windows Sleep(1) stalls. */
+              tap_tx_space_cv.wait_for(lk, std::chrono::milliseconds(2),
+                                       [&]() { return stopping() || tap_tx_q.size() < 384u; });
+              if (tap_tx_q.size() >= 512u) continue;
+            }
+          }
           if (!sta_ptr->tap().read(eth, 100u)) {
             Sleep(5u);
             continue;
@@ -779,6 +791,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   if (!pipe.valid()) {
     error = "cannot create pipe " + cfg.pipe_name + " (gle=" + std::to_string(GetLastError()) + ")";
     loop_done.store(true);
+    tap_tx_space_cv.notify_all();
     if (tap_thread.joinable()) tap_thread.join();
     if (tap_tx_ev) CloseHandle(tap_tx_ev);
     if (wifi_sta) wifi_sta->stop();
@@ -956,9 +969,8 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
 
   auto on_frame = [&](const RxFrame &rf) {
     if (rf.dot11.size() < 24u) return;
-    const uint64_t rx_now_ms = ctx.bus.now_ms();
     if (rf.source == RxFrameSource::WmiMgmt) {
-      record_bss_from_mgmt(bss_map, rf, rx_now_ms);
+      record_bss_from_mgmt(bss_map, rf, ctx.bus.now_ms());
     }
     if (wifi_sta && qca_sta && qca_sta->active()) {
       ::RxFrame sta_rx{};
@@ -1063,6 +1075,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   const uint64_t t_start = ctx.bus.now_ms();
   uint64_t t_log = t_start;
   uint64_t t_stop_check = t_start;
+  uint64_t t_fw_check = t_start;
   VdevRecoveryState recovery{};
   recovery.reset(t_start);
   uint32_t dp_noack_streak = 0;
@@ -1107,7 +1120,31 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   uint64_t sta_burst_sample_ms = 0u;
   uint64_t sta_burst_prev_bytes = 0u;
   uint64_t sta_burst_until_ms = 0u;
+  uint32_t sta_heavy_burst_ticks = 0u;
+  uint64_t vdev_suspended_since_ms = 0u;
+  uint64_t vdev_resume_until_ms = 0u;
+  bool vdev_suspend_disabled = false;
   uint64_t tx_psf_paced = 0u;
+  auto ensure_awdl_resumed = [&](const char *why) {
+    if (!mon.vdev_suspended()) return;
+    if (dp_tx_on) {
+      dptx.set_doorbell_coalesce(false);
+      dptx.flush_doorbell(ctx, true);
+    }
+    if (mon.resume_vdev(ctx, on_frame, log)) {
+      if (qca_sta) qca_sta->reapply_mcc_policy();
+      vdev_suspended_since_ms = 0u;
+    } else {
+      emit(log, std::string("radio: serve: vdev=0 resume failed (") + why +
+                    "); disabling burst MCC suspend and rebuilding VDEV");
+      vdev_suspend_disabled = true;
+      vdev_suspended_since_ms = 0u;
+      std::string rerr;
+      if (rebuild_vdev(self_mac, "resume-fallback", rerr)) {
+        if (qca_sta) qca_sta->reapply_mcc_policy();
+      }
+    }
+  };
   std::vector<std::vector<uint8_t>> local_tap;
   local_tap.reserve(256u);
   HANDLE hi_res_timer = CreateWaitableTimerExW(
@@ -1126,6 +1163,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
 
   auto start_fw_scan = [&](const std::vector<uint8_t> &ssid, bool background) {
     if (scan_st.active) return;
+    ensure_awdl_resumed("scan");
     const uint64_t now_ms = ctx.bus.now_ms();
     if (background && last_data_ms > 0u && now_ms >= last_data_ms && now_ms - last_data_ms < 15000u) {
       emit(log, "radio: scan: yielded to active AirDrop traffic");
@@ -1189,10 +1227,13 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
         break;
       }
     }
-    if (ctx.is_fw_crashed()) {
-      error = "firmware crashed in serve loop" + ctx.diag_suffix();
-      ok = false;
-      break;
+    if (now_loop - t_fw_check >= 100u) {
+      t_fw_check = now_loop;
+      if (ctx.is_fw_crashed()) {
+        error = "firmware crashed in serve loop" + ctx.diag_suffix();
+        ok = false;
+        break;
+      }
     }
 
     /* Drain NekoDropService stdin commands ("rejoin", "scan [hex]", "scan-bg [hex]"). */
@@ -1248,12 +1289,22 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
     uint32_t sta_tx_work = 0u;
     if (wifi_sta) {
       local_tap.clear();
-      {
-        std::lock_guard<std::mutex> lk(tap_tx_mu);
-        for (int k = 0; k < 256 && !tap_tx_q.empty(); ++k) {
-          local_tap.push_back(std::move(tap_tx_q.front()));
-          tap_tx_q.pop_front();
+      const uint32_t tx_room =
+          (qca_sta && wifi_sta->tx_wait_queued() == 0u)
+              ? std::min<uint32_t>(dptx.sta_tx_room_slots(), 256u)
+              : 0u;
+      if (tx_room > 0u) {
+        bool notify_space = false;
+        {
+          std::lock_guard<std::mutex> lk(tap_tx_mu);
+          const bool was_high = (tap_tx_q.size() >= 384u);
+          for (uint32_t k = 0u; k < tx_room && !tap_tx_q.empty(); ++k) {
+            local_tap.push_back(std::move(tap_tx_q.front()));
+            tap_tx_q.pop_front();
+          }
+          notify_space = was_high && (tap_tx_q.size() < 384u);
         }
+        if (notify_space) tap_tx_space_cv.notify_one();
       }
       if (!local_tap.empty()) {
         wifi_sta->begin_tx_batch();
@@ -1265,7 +1316,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
         {
           std::lock_guard<std::mutex> lk(tap_tx_mu);
           for (auto &eth : local_tap) {
-            if (tap_tx_free.size() < 256u && eth.capacity() <= 4096u) {
+            if (tap_tx_free.size() < 512u && eth.capacity() <= 4096u) {
               eth.clear();
               tap_tx_free.push_back(std::move(eth));
             }
@@ -1294,6 +1345,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
       if (!got) break;
       ++tx_reqs;
       if (req.type == RADIO_LINK_SET_CHANNEL && req.payload.size() == 1u) {
+        ensure_awdl_resumed("set_channel");
         const uint16_t ch = req.payload[0];
         std::string cerr;
         if (mon.change_channel(ctx, ch, cerr, log)) {
@@ -1315,6 +1367,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
           log(fb);
         }
       } else if (req.type == RADIO_LINK_SET_ADDRESS && req.payload.size() == 6u) {
+        ensure_awdl_resumed("set_address");
         std::array<uint8_t, 6> next_mac{};
         std::memcpy(next_mac.data(), req.payload.data(), 6u);
         if (next_mac != mon.vdev_mac()) {
@@ -1352,31 +1405,37 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
             q.has_txp = true;
           }
           q.frame = std::move(tx_frame);
-          if (kind == AwdlFrameKind::DataAwdl) {
+          const bool is_bcast_awdl =
+              (q.frame.size() >= 10u && (q.frame[4] & 0x01u) != 0u);
+          const bool is_bcast_awdl_act =
+              (kind == AwdlFrameKind::ActionAwdl && is_bcast_awdl);
+          const bool awdl_data_busy_now =
+              (last_awdl_peer_rx_ms > 0u && now_loop >= last_awdl_peer_rx_ms &&
+               now_loop - last_awdl_peer_rx_ms < 5000u) ||
+              (dp_tx_on && dptx.ready_peer_count() > 0u && last_data_ms > 0u &&
+               now_loop >= last_data_ms && now_loop - last_data_ms < 5000u) ||
+              !data_tx_q.empty();
+          const bool wifi_burst_now = (sta_burst_until_ms > now_loop);
+          /* In 5G+5G MCC during an active Wi-Fi burst with no active AirDrop data
+           * session, WMI_MGMT_TX on vdev=0 forces firmware into a ~240 ms off-channel
+           * dwell. While vdev=0 is suspended for a heavy Wi-Fi burst, drop idle
+           * broadcast/multicast AWDL discovery frames (PSF & idle mDNS) without
+           * waking vdev=0; any unicast AWDL frame wakes vdev=0 immediately. */
+          if ((is_bcast_awdl && mon.vdev_suspended() && !awdl_data_busy_now &&
+               (!dp_tx_on || dptx.ready_peer_count() == 0u)) ||
+              (is_bcast_awdl_act && qca_sta && qca_sta->mcc_active() && wifi_burst_now &&
+               !awdl_data_busy_now && last_idle_psf_tx_ms > 0u &&
+               now_loop >= last_idle_psf_tx_ms && now_loop - last_idle_psf_tx_ms < 8000u)) {
+            ++tx_psf_paced;
+          } else if (kind == AwdlFrameKind::DataAwdl) {
+            ensure_awdl_resumed("awdl-data-tx");
             if (data_tx_q.size() < max_data_tx_q) data_tx_q.push_back(std::move(q));
             else ++tx_qdrop;
           } else {
-            /* In 5G+5G MCC during a Wi-Fi burst with zero nearby AWDL peers, pace
-             * broadcast AWDL discovery Action frames (24 Hz -> 2 Hz) so WMI_MGMT_TX on
-             * vdev=0 does not yank the radio off the Wi-Fi channel mid-burst. Any
-             * incoming AWDL frame from an iPhone immediately restores full rate. */
-            const bool is_bcast_awdl_act =
-                (kind == AwdlFrameKind::ActionAwdl && q.frame.size() >= 10u &&
-                 (q.frame[4] & 0x01u) != 0u);
-            const bool no_recent_awdl_peer =
-                (last_awdl_peer_rx_ms == 0u ||
-                 (now_loop >= last_awdl_peer_rx_ms && now_loop - last_awdl_peer_rx_ms >= 5000u));
-            const bool wifi_burst_now = (sta_burst_until_ms > now_loop);
-            if (is_bcast_awdl_act && qca_sta && qca_sta->mcc_active() && wifi_burst_now &&
-                no_recent_awdl_peer && data_tx_q.empty() &&
-                last_idle_psf_tx_ms > 0u && now_loop >= last_idle_psf_tx_ms &&
-                now_loop - last_idle_psf_tx_ms < 500u) {
-              ++tx_psf_paced;
-            } else {
-              if (is_bcast_awdl_act) last_idle_psf_tx_ms = now_loop;
-              if (mgmt_tx_q.size() < kMaxMgmtTxQueue) mgmt_tx_q.push_back(std::move(q));
-              else ++tx_qdrop;
-            }
+            ensure_awdl_resumed("awdl-mgmt-tx");
+            if (is_bcast_awdl_act) last_idle_psf_tx_ms = now_loop;
+            if (mgmt_tx_q.size() < kMaxMgmtTxQueue) mgmt_tx_q.push_back(std::move(q));
+            else ++tx_qdrop;
           }
         } else {
           ++tx_drop;
@@ -1560,22 +1619,31 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
         wifi_sta->rejoin("firmware peer kickout");
       }
       /* Dynamically shift 5G+5G MCC airtime without mid-burst churn:
-       *  - 50/50 when AWDL data or an AWDL peer is active (4 s hold)
-       *  - steady 80/20 (35 ms latency) whenever AWDL is idle. */
+       *  - 50/50 when AWDL data/mDNS or an AirDrop transfer is active (4 s hold)
+       *  - steady 80/20 (30 ms latency) whenever AWDL is idle or only passive
+       *    bystander PSF beacons are heard. */
       const uint64_t now_mcc = ctx.bus.now_ms();
       const auto &mst = mon.stats();
-      if (mst.awdl_action > 0u || mst.awdl_data > 0u) {
-        const uint64_t cur_awdl_rx_cnt = static_cast<uint64_t>(mst.awdl_action) + mst.awdl_data;
+      if (mst.awdl_data > 0u) {
+        const uint64_t cur_awdl_rx_cnt = static_cast<uint64_t>(mst.awdl_data);
         if (cur_awdl_rx_cnt != prev_awdl_rx_cnt) {
           prev_awdl_rx_cnt = cur_awdl_rx_cnt;
           last_awdl_peer_rx_ms = now_mcc;
         }
       }
-      if (sta_burst_sample_ms == 0u || now_mcc - sta_burst_sample_ms >= 250u) {
+      if (sta_burst_sample_ms == 0u || now_mcc - sta_burst_sample_ms >= 100u) {
         const uint64_t cur_sta_bytes = wifi_sta->rx_bytes() + wifi_sta->tx_bytes();
-        if (sta_burst_sample_ms != 0u && cur_sta_bytes >= sta_burst_prev_bytes &&
-            (cur_sta_bytes - sta_burst_prev_bytes) >= 65536u) {
+        const uint64_t delta_bytes =
+            (sta_burst_sample_ms != 0u && cur_sta_bytes >= sta_burst_prev_bytes)
+                ? (cur_sta_bytes - sta_burst_prev_bytes)
+                : 0u;
+        if (delta_bytes >= 16384u) {
           sta_burst_until_ms = now_mcc + 1000u;
+        }
+        if (delta_bytes >= 131072u) {
+          ++sta_heavy_burst_ticks;
+        } else {
+          sta_heavy_burst_ticks = 0u;
         }
         sta_burst_prev_bytes = cur_sta_bytes;
         sta_burst_sample_ms = now_mcc;
@@ -1594,7 +1662,40 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
           has_uc_awdl_data || awdl_peer_active ||
           (dp_tx_on && dptx.ready_peer_count() > 0u && last_data_ms > 0u &&
            now_mcc >= last_data_ms && now_mcc - last_data_ms < 4000u);
-      qca_sta->set_awdl_busy(awdl_busy);
+      if (mon.vdev_suspended()) {
+        const bool burst_ended = (sta_burst_until_ms <= now_mcc);
+        const uint64_t susp_age =
+            (vdev_suspended_since_ms > 0u && now_mcc >= vdev_suspended_since_ms)
+                ? (now_mcc - vdev_suspended_since_ms)
+                : 0u;
+        const bool peek_due =
+            (susp_age >= 15000u && (!dp_tx_on || dptx.stats().inflight < 64u || susp_age >= 17000u));
+        if (awdl_busy || burst_ended || peek_due || !qca_sta->mcc_active()) {
+          if (peek_due && !burst_ended) {
+            vdev_resume_until_ms = now_mcc + 1500u;
+            last_idle_psf_tx_ms = now_mcc;
+          }
+          ensure_awdl_resumed(awdl_busy ? "awdl-busy" : (peek_due ? "awdl-peek" : "burst-end"));
+          sta_heavy_burst_ticks = 0u;
+        }
+      } else {
+        qca_sta->set_awdl_busy(awdl_busy);
+        if (!vdev_suspend_disabled && qca_sta->mcc_active() && sta_heavy_burst_ticks >= 2u &&
+            !awdl_busy && !scan_st.active && mgmt_tx_q.empty() && data_tx_q.empty() &&
+            mon.mgmt_inflight() == 0u && (!dp_tx_on || dptx.ready_peer_count() == 0u) &&
+            now_mcc >= vdev_resume_until_ms) {
+          if (mon.suspend_vdev(ctx, on_frame, log)) {
+            vdev_suspended_since_ms = now_mcc;
+            if (dp_tx_on) dptx.set_doorbell_coalesce(true);
+          } else {
+            emit(log, "radio: serve: vdev=0 suspend failed; staying in 80/20 MCC");
+            vdev_suspend_disabled = true;
+          }
+        }
+      }
+      if (dp_tx_on && dptx.pending_doorbell() > 0u) {
+        dptx.flush_doorbell(ctx, false);
+      }
     }
 
     const uint64_t now = ctx.bus.now_ms();
@@ -1634,7 +1735,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
     } else {
       dp_stuck_warned = false;
     }
-    {
+    if (!mon.vdev_suspended()) {
       const auto &st = mon.stats();
       const uint64_t cur_rx_total = static_cast<uint64_t>(st.wmi_mgmt_rx) + st.rxdma_frames +
                                     st.reo_frames + st.wbm_rx_decoded;
@@ -1751,7 +1852,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
         std::snprintf(wsb, sizeof(wsb),
                       "radio: wifi: %s ch=%u w=%u tap_rx=%llu tap_tx=%llu "
                       "sta_tx=%llu/%llu(ack=%llu,fail=%llu) sta_rx=%llu/%llu(dec=%llu,undec=%llu,amsdu=%llu) "
-                      "ba=%u rate=%s rx_r=m%u/b%u tap_w=%llu/%lluus(qm=%llu,drp=%llu) mcc=%u/%u psf_p=%llu",
+                      "ba=%u rate=%s rx_r=m%u/b%u tap_w=%llu/%lluus(qm=%llu,drp=%llu) txd=%llu mcc=%u/%u susp=%d psf_p=%llu",
                       wifi_sta->state_name(), qca_sta->sta_params().channel,
                       qca_sta->sta_params().width,
                       static_cast<unsigned long long>(wifi_sta->rx_packets()),
@@ -1772,8 +1873,10 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
                       static_cast<unsigned long long>(ws.max_us),
                       static_cast<unsigned long long>(ws.queued_max),
                       static_cast<unsigned long long>(ws.drops),
+                      static_cast<unsigned long long>(wifi_sta->tx_wait_dropped()),
                       qca_sta->mcc_active() ? qca_sta->mcc_sta_quota() : 0u,
                       qca_sta->mcc_active() ? (100u - qca_sta->mcc_sta_quota()) : 0u,
+                      mon.vdev_suspended() ? 1 : 0,
                       static_cast<unsigned long long>(tx_psf_paced));
         log(wsb);
       }
@@ -1791,6 +1894,11 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
         decide_serve_wait(poll_work, tx_reqs + sta_tx_work, did_tx, has_immediate_queue_work,
                           has_pending_inflight, next_retry_due_ms, now, idle_spins);
     if (wait_dec.kind == ServeWaitKind::TimedWait) {
+      mon.flush_rx_shadow(ctx);
+      if (dp_tx_on) {
+        dptx.flush_doorbell(ctx, true);
+        dptx.flush_comp_shadow(ctx);
+      }
       HANDLE tx_ev = pipe.shm_tx_event();
       if (hi_res_timer && (tx_ev || tap_tx_ev)) {
         const bool armed_shm = tx_ev ? pipe.arm_shm_tx_wait() : false;
@@ -1823,6 +1931,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   if (hi_res_timer) CloseHandle(hi_res_timer);
 
   loop_done.store(true);
+  tap_tx_space_cv.notify_all();
   if (tap_thread.joinable()) tap_thread.join();
   if (tap_tx_ev) CloseHandle(tap_tx_ev);
   if (reader.joinable()) reader.join();

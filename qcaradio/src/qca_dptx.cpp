@@ -3,6 +3,7 @@
 #include "qca_awdl.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -1737,14 +1738,40 @@ bool QcaDpTxSession::submit(PostReadyContext &ctx, std::span<const uint8_t> dot1
   return submit_ex(ctx, dot11_frame, retries, first_ms, now_ms, error, log) == DpSubmitResult::Ok;
 }
 
-void QcaDpTxSession::flush_doorbell(PostReadyContext &ctx) {
+void QcaDpTxSession::flush_doorbell(PostReadyContext &ctx, bool force) {
   if (_pending_doorbell == 0u) return;
+  if (!force && _coalesce_doorbell && _pending_doorbell < 24u) {
+    const uint64_t now_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    if (_last_tcl_flush_us > 0u && now_us >= _last_tcl_flush_us &&
+        now_us - _last_tcl_flush_us < 250u) {
+      return;
+    }
+    _last_tcl_flush_us = now_us;
+  } else if (_coalesce_doorbell) {
+    _last_tcl_flush_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
   DpRing *tcl = ctx.dp.find_ring(kTclRingId);
   if (tcl) {
     ctx.dma.barrier();
     ctx.bus.write32(DpRuntime::kHalShadowBase + 4u * tcl->shadow, tcl->hp);
   }
   _pending_doorbell = 0u;
+}
+
+void QcaDpTxSession::flush_comp_shadow(PostReadyContext &ctx) {
+  if (!_inited || _comp_tp_pending == 0u) return;
+  DpRing *comp = ctx.dp.find_ring(kTxCompRingId);
+  if (comp) {
+    ctx.bus.write32(DpRuntime::kHalShadowBase + 4u * comp->shadow, comp->tp);
+  }
+  _comp_tp_pending = 0u;
+  _comp_tp_flush_ms = ctx.bus.now_ms();
 }
 
 uint32_t QcaDpTxSession::poll_completions(PostReadyContext &ctx, const DpTxDoneFn &on_done,
@@ -1754,8 +1781,9 @@ uint32_t QcaDpTxSession::poll_completions(PostReadyContext &ctx, const DpTxDoneF
   if (!comp) return 0u;
   const uint32_t words = comp->entry_dw * comp->nent;
   const uint32_t hp = *ctx.dp.rdp_slot(comp->ring_id) % words;
+  const uint64_t now_c = (comp->tp != hp) ? ctx.bus.now_ms() : 0u;
   uint32_t processed = 0u;
-  int budget = 512;
+  int budget = 1024;
   while (comp->tp != hp && budget-- > 0) {
     ++processed;
     const uint8_t *ent = comp->buf.cpu + static_cast<size_t>(comp->tp) * 4u;
@@ -1796,7 +1824,6 @@ uint32_t QcaDpTxSession::poll_completions(PostReadyContext &ctx, const DpTxDoneF
         if (mcs < _stats.min_mcs) _stats.min_mcs = mcs;
         if (mcs > _stats.max_mcs) _stats.max_mcs = mcs;
       }
-      const uint64_t now_c = ctx.bus.now_ms();
       const uint32_t age_ms = (now_c >= s.ts_ms) ? static_cast<uint32_t>(now_c - s.ts_ms) : 0u;
       const uint32_t dt_ms =
           (_last_done_ms > 0u && now_c >= _last_done_ms) ? static_cast<uint32_t>(now_c - _last_done_ms) : 0u;
@@ -1849,7 +1876,16 @@ uint32_t QcaDpTxSession::poll_completions(PostReadyContext &ctx, const DpTxDoneF
     comp->tp = (comp->tp + comp->entry_dw) % words;
   }
   if (processed > 0u) {
-    ctx.bus.write32(DpRuntime::kHalShadowBase + 4u * comp->shadow, comp->tp);
+    _comp_tp_pending += processed;
+  }
+  if (_comp_tp_pending > 0u) {
+    const uint32_t thresh = std::min<uint32_t>(64u, std::max<uint32_t>(1u, comp->nent / 8u));
+    const uint64_t now_f = (processed > 0u) ? now_c : ctx.bus.now_ms();
+    if (_comp_tp_pending >= thresh || now_f > _comp_tp_flush_ms) {
+      ctx.bus.write32(DpRuntime::kHalShadowBase + 4u * comp->shadow, comp->tp);
+      _comp_tp_pending = 0u;
+      _comp_tp_flush_ms = now_f;
+    }
   }
   return processed;
 }

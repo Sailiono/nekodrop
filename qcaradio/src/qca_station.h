@@ -67,6 +67,9 @@ public:
   bool take_kickout();
   /* Dynamically shift 5G+5G MCC airtime quota between AWDL-idle (80/20) and AWDL-busy (50/50). */
   void set_awdl_busy(bool busy);
+  void reapply_mcc_policy() {
+    if (_associated && _vdev_up) apply_mcc_policy(_awdl_busy, true);
+  }
   const QcaStationStats &stats() const { return _stats; }
 
   /* StaDevice interface. */
@@ -107,8 +110,10 @@ public:
   void sta_leave() override;
   const StaParams &sta_params() const override { return _params; }
   bool sta_he_capable() const override { return true; }
-  /* Keep RX A-MSDU off so WCN7850 REO delivers 100% hw-decrypted single MSDUs (undec=0). */
-  bool sta_rx_amsdu_capable() const override { return false; }
+  /* WCN7850 REO hardware-deaggregates A-MSDUs with MPDU crypto metadata propagated from first_msdu. */
+  bool sta_rx_amsdu_capable() const override { return true; }
+  /* WCN7850 REO queue descriptors hold 1 base + 3 ext blocks supporting full 256-frame HE RX BA. */
+  uint16_t sta_rx_ba_max_window() const override { return 256u; }
   bool sta_160mhz_capable() const override { return true; }
 
 private:

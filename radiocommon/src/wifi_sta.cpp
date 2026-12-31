@@ -368,6 +368,7 @@ void WifiStation::reset_join_state() {
   _reauth_until = 0;
   _eap_starts = 0;
   _next_logon_check = 0;
+  _he_active = false;
   clear_link_keys(!_cfg.eap_config.empty());
   _ap_heard_us = _silence_probe_us = 0;
   _action_logged = 0;
@@ -1225,6 +1226,7 @@ void WifiStation::handle_mgmt(const RxFrame &in) {
       _log(p.he ? "station: Wi-Fi 6 (HE) agreed, BSS color " + std::to_string(resp.bss_color())
                 : std::string("station: the access point answered without HE, staying on Wi-Fi 5"));
     }
+    _he_active = p.he;
     _dev.sta_join_update(p);
     if (!_dev.sta_associated(aid, _dtim)) return fail("the firmware refused the association");
     _dev.sta_rate_control();
@@ -1317,7 +1319,8 @@ void WifiStation::handle_mgmt(const RxFrame &in) {
   } else if (sub == 0xd0 && f.len >= 33) {
     /* Block Ack request from the AP: firmware session + answer. */
     awdl::AddbaRequest r;
-    if (!awdl::parse_addba_request(f.data, f.len, _addr.data(), &r)) return;
+    const uint16_t max_win = _he_active ? _dev.sta_rx_ba_max_window() : awdl::kBaWindowMax;
+    if (!awdl::parse_addba_request(f.data, f.len, _addr.data(), &r, max_win)) return;
     _ap_ba_requests++;
     std::vector<uint8_t> a(awdl::kAddbaResponseLength);
     const bool allow_amsdu = _dev.sta_rx_amsdu_capable();

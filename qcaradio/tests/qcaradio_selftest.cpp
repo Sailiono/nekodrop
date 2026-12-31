@@ -3343,6 +3343,240 @@ void test_concurrent_sta_failure_callbacks_and_awdl_continuity() {
   pass("Concurrent STA nonfatal failure callback lifetime & AWDL continuity");
 }
 
+void test_wcn7850_rx_amsdu_mcc_suspend_and_shadow_coalescing() {
+  auto p32 = [](uint8_t *dst, uint32_t v) { std::memcpy(dst, &v, 4u); };
+  auto p16 = [](uint8_t *dst, uint16_t v) { std::memcpy(dst, &v, 2u); };
+  auto p64 = [](uint8_t *dst, uint64_t v) { std::memcpy(dst, &v, 8u); };
+
+  MockQcaBus bus;
+  SimMappedHost dma;
+  qca::DpRuntime dp{};
+  assert(dma.alloc(1024u, 4096u, 1ULL << 32, dp.rdp_buf));
+  std::memset(dp.rdp_buf.cpu, 0, 1024u);
+  assert(dma.alloc(static_cast<size_t>(qca::DpRuntime::kNumSptPages) * 4096u, 4096u, 1ULL << 32,
+                   dp.spt_buf));
+  std::memset(dp.spt_buf.cpu, 0, dp.spt_buf.bytes);
+
+  auto add_ring = [&](const char *name, uint32_t id, uint32_t dw, uint32_t nent, uint32_t shadow,
+                      bool is_dst) -> qca::DpRing & {
+    qca::DpRing &r = dp.rings[dp.ring_count++];
+    r.name = name;
+    r.ring_id = id;
+    r.entry_dw = dw;
+    r.nent = nent;
+    r.shadow = shadow;
+    r.is_dst = is_dst;
+    assert(dma.alloc(static_cast<size_t>(dw) * nent * 4u, 4096u, 1ULL << 32, r.buf));
+    std::memset(r.buf.cpu, 0, r.buf.bytes);
+    return r;
+  };
+  qca::DpRing &reo1 = add_ring("REO_DST1", 1u, 8u, 512u, 1u, true);
+  qca::DpRing &tcl = add_ring("TCL_DATA", qca::QcaDpTxSession::kTclRingId, 8u, 64u, 12u, false);
+  qca::DpRing &comp =
+      add_ring("WBM2SW_TXCOMP", qca::QcaDpTxSession::kTxCompRingId, 8u, 512u, 21u, true);
+
+  WcnWmi wmi{};
+  wmi.caps.tx_chain_mask = 3u;
+  wmi.caps.rx_chain_mask = 3u;
+  struct PendingEv {
+    uint32_t id = 0;
+    std::vector<uint8_t> body;
+  };
+  std::vector<PendingEv> pending_evs;
+  std::vector<uint32_t> sent_wmi_ids;
+  const std::array<uint8_t, 6> self_mac = {0x02, 0x12, 0x34, 0x56, 0x78, 0x9A};
+  const std::array<uint8_t, 6> bssid = {0x00, 0x25, 0x00, 0xFF, 0x94, 0x73};
+
+  qca::PostReadyContext ctx{bus, dma, dp, wmi};
+  ctx.wmi_credits = []() { return 32u; };
+  ctx.is_fw_crashed = []() { return false; };
+  ctx.send_htt = [](const void *, size_t) { return true; };
+  ctx.poll_ce = [&](const std::function<void(uint32_t, std::span<const uint8_t>)> &on_wmi) {
+    auto evs = std::move(pending_evs);
+    pending_evs.clear();
+    for (const auto &ev : evs) on_wmi(ev.id, ev.body);
+  };
+  ctx.send_wmi = [&](uint32_t id, const void *, size_t, const char *) -> bool {
+    sent_wmi_ids.push_back(id);
+    if (id == 0x5003u /* VDEV_START */) {
+      std::vector<uint8_t> r(20u, 0u);
+      p32(r.data() + 0u, (0x28u << 16) | 16u);
+      p32(r.data() + 4u, 0u); /* vdev_id */
+      p32(r.data() + 16u, 0u); /* status OK */
+      pending_evs.push_back({0x5001u, std::move(r)});
+    } else if (id == 0x5006u /* VDEV_STOP */) {
+      std::vector<uint8_t> r(8u, 0u);
+      p32(r.data() + 0u, (0x29u << 16) | 4u);
+      p32(r.data() + 4u, 0u); /* vdev_id */
+      pending_evs.push_back({0x5002u, std::move(r)});
+    } else if (id == 0x6005u /* PEER_ASSOC */) {
+      std::vector<uint8_t> r(16u, 0u);
+      p32(r.data() + 0u, (0x1B2u << 16) | 12u);
+      p32(r.data() + 4u, 0u);
+      std::memcpy(r.data() + 8u, bssid.data(), 6u);
+      pending_evs.push_back({0x6006u, std::move(r)});
+    }
+    return true;
+  };
+
+  /* 1. Hardware RX A-MSDU first_msdu -> last_msdu metadata propagation + flush_rx_shadow. */
+  qca::QcaMonSession mon;
+  std::string err;
+  assert(mon.setup_rx_datapath(ctx, false, false, err));
+  assert(mon.setup_vdev(ctx, 149u, qca::MonVdevType::Sta, self_mac, bssid, false, false, false,
+                        true, false, err, {}, 1u, true, true, true, true, 100u));
+
+  auto build_rx_buf = [&](uint32_t buf_idx, bool first, bool last, bool encrypted,
+                          uint32_t pn0, uint16_t peer_id, uint16_t freq, uint8_t tag_byte) {
+    /* Resolve buffer CPU address from SPT page kRxSptFirstPage=256. */
+    const uint32_t page = 256u + (buf_idx / 512u);
+    const uint32_t slot = buf_idx % 512u;
+    const uint64_t pa =
+        *reinterpret_cast<const uint64_t *>(dp.spt_buf.cpu + static_cast<size_t>(page) * 4096u +
+                                            static_cast<size_t>(slot) * 8u);
+    uint8_t *buf = dma.map_pa(pa, 2048u);
+    assert(buf != nullptr);
+    std::memset(buf, 0, 2048u);
+    constexpr uint32_t kFrameLen = 40u;
+    p16(buf + 50u, first ? static_cast<uint16_t>(1u << 12) : 0u);
+    p32(buf + 80u, kFrameLen);
+    p32(buf + 84u, 1u << 8); /* decap = NATIVE_WIFI */
+    if (first && encrypted) {
+      p32(buf + 96u, (4u << 8) | (10u << 14) | (3u << 18)); /* HE MCS10 160MHz */
+      p32(buf + 108u, freq);
+      p32(buf + 128u, 1u << 24); /* ENCRYPT_REQUIRED */
+      p32(buf + 132u, 0u);       /* DECRYPT_STATUS_CODE_OK */
+      p32(buf + 164u, pn0);
+      p32(buf + 180u, (6u << 2) | (0u << 15)); /* CCMP128 */
+      p16(buf + 194u, peer_id);
+      p32(buf + 196u, (1u << 9) | (1u << 18)); /* enc_valid | was_encrypted */
+    } else if (!first) {
+      /* Real WCN7850 continuation subframe layout: mpdu_start zeroed, info13=0x02100000. */
+      p32(buf + 128u, 0x02100000u);
+      p32(buf + 132u, 0u);
+    }
+    uint8_t *dot11 = buf + 400u; /* kHalRxDescBytes */
+    dot11[0] = 0x88u; /* QoS Data */
+    dot11[1] = encrypted ? 0x42u : 0x02u; /* FromDS (+ Protected) */
+    std::memcpy(dot11 + 4u, self_mac.data(), 6u);
+    std::memcpy(dot11 + 10u, bssid.data(), 6u);
+    std::memcpy(dot11 + 16u, bssid.data(), 6u);
+    dot11[24] = 0x80u; /* A-MSDU bit should be cleared by decoder */
+    dot11[26] = tag_byte;
+
+    uint8_t *ent = reo1.buf.cpu + static_cast<size_t>(reo1.hp) * 4u;
+    std::memset(ent, 0, 32u);
+    const uint32_t cookie = (page << 9) | slot;
+    p32(ent + 4u, cookie << 12);
+    p32(ent + 16u, (first ? 1u : 0u) | (last ? 2u : 0u));
+    p64(ent + 20u, pa);
+    p32(ent + 28u, (1u << 1)); /* push_reason = 1 (ROUTING_INSTRUCTION) */
+    reo1.hp = (reo1.hp + reo1.entry_dw) % (reo1.entry_dw * reo1.nent);
+    *dp.rdp_slot(reo1.ring_id) = reo1.hp;
+  };
+
+  build_rx_buf(0u, true, false, true, 0x04030201u, 42u, 5180u, 0xAAu);
+  build_rx_buf(1u, false, true, true, 0u, 0u, 0u, 0xBBu);
+  build_rx_buf(2u, true, true, false, 0u, 0u, 0u, 0xCCu);
+
+  struct GotRx {
+    bool hw_dec = false;
+    uint8_t enc = 0;
+    uint16_t peer_id = 0;
+    uint16_t freq = 0;
+    uint32_t rate = 0;
+    std::array<uint8_t, 8> hdr{};
+    uint8_t tag = 0;
+    uint8_t qos0 = 0;
+  };
+  std::vector<GotRx> rx_seen;
+  const uint32_t reo1_shadow_addr = qca::DpRuntime::kHalShadowBase + 4u * reo1.shadow;
+  bus.regs.erase(reo1_shadow_addr);
+  bus.clock_ms = 100u; /* Same ms as initial flush -> coalesced below 64-entry threshold. */
+  mon.poll(ctx, [&](const qca::RxFrame &rf) {
+    GotRx g{};
+    g.hw_dec = rf.hw_decrypted;
+    g.enc = rf.encrypt_type;
+    g.peer_id = rf.peer_id;
+    g.freq = rf.freq_mhz;
+    g.rate = rf.rate_n_flags;
+    g.hdr = rf.crypto_hdr;
+    g.tag = rf.dot11[26];
+    g.qos0 = rf.dot11[24];
+    rx_seen.push_back(g);
+  });
+  assert(rx_seen.size() == 3u);
+  /* Subframe 0 (first) and Subframe 1 (continuation) carry identical MPDU crypto/rate metadata. */
+  assert(rx_seen[0].hw_dec && rx_seen[0].enc == 6u && rx_seen[0].peer_id == 42u &&
+         rx_seen[0].freq == 5180u && rx_seen[0].rate != 0u && rx_seen[0].tag == 0xAAu &&
+         (rx_seen[0].qos0 & 0x80u) == 0u);
+  assert(rx_seen[1].hw_dec && rx_seen[1].enc == 6u && rx_seen[1].peer_id == 42u &&
+         rx_seen[1].freq == 5180u && rx_seen[1].rate == rx_seen[0].rate &&
+         rx_seen[1].hdr == rx_seen[0].hdr && rx_seen[1].tag == 0xBBu);
+  /* Subframe 2 (fresh unencrypted single-MSDU) must NOT inherit stale A-MSDU state. */
+  assert(!rx_seen[2].hw_dec && rx_seen[2].enc == 7u && rx_seen[2].tag == 0xCCu);
+  /* flush_rx_shadow writes the exact coalesced REO_DST1 TP shadow register. */
+  mon.flush_rx_shadow(ctx);
+  assert(bus.regs.count(reo1_shadow_addr) == 1u && bus.regs[reo1_shadow_addr] == reo1.tp &&
+         reo1.tp == 3u * reo1.entry_dw);
+
+  /* 2. Dynamic Burst MCC suspend_vdev / resume_vdev WMI sequence & fault-free state transitions. */
+  sent_wmi_ids.clear();
+  assert(!mon.vdev_suspended());
+  assert(mon.suspend_vdev(ctx, {}));
+  assert(mon.vdev_suspended());
+  assert(sent_wmi_ids.size() == 2u && sent_wmi_ids[0] == 0x5007u /* VDEV_DOWN */ &&
+         sent_wmi_ids[1] == 0x5006u /* VDEV_STOP */);
+  std::string fault_reason;
+  assert(!mon.consume_vdev_fault(fault_reason));
+
+  sent_wmi_ids.clear();
+  assert(mon.resume_vdev(ctx, {}));
+  assert(!mon.vdev_suspended());
+  assert(sent_wmi_ids.size() >= 6u && sent_wmi_ids[0] == 0x5003u /* VDEV_START */ &&
+         sent_wmi_ids[1] == 0x6005u /* PEER_ASSOC */ &&
+         sent_wmi_ids[2] == 0x5005u /* VDEV_UP */);
+  assert(!mon.consume_vdev_fault(fault_reason));
+
+  /* 3. DP TX sta_tx_room_slots 512-slot cap and coalesced WBM2SW_TXCOMP shadow flush. */
+  qca::QcaDpTxSession dptx;
+  qca::DpTxConfig dcfg{};
+  dcfg.encrypt_open = true;
+  assert(dptx.init(ctx, 0u, 0u, dcfg, err));
+  assert(dptx.sta_tx_room_slots() == 512u);
+
+  std::vector<uint8_t> sta_fr(40u, 0x22u);
+  sta_fr[0] = 0x08u;
+  sta_fr[1] = 0x01u;
+  assert(dptx.submit_vdev_frame(ctx, 1u, 1u, 0x10u, sta_fr, bus.clock_ms, err, {}, 1u) ==
+         qca::DpSubmitResult::Ok);
+  assert(dptx.sta_tx_room_slots() == 511u);
+  dptx.flush_doorbell(ctx, true);
+  *dp.rdp_slot(tcl.ring_id) = tcl.hp;
+
+  /* Complete slot 0 at t=0 (same ms as initial _comp_tp_flush_ms=0): held until flush_comp_shadow. */
+  bus.clock_ms = 0u;
+  const uint32_t comp_shadow_addr = qca::DpRuntime::kHalShadowBase + 4u * comp.shadow;
+  bus.regs.erase(comp_shadow_addr);
+  {
+    uint8_t *ent = comp.buf.cpu + static_cast<size_t>(comp.hp) * 4u;
+    std::memset(ent, 0, 32u);
+    p32(ent + 4u, (5u << 8) | ((0u << 2) << 12));
+    p32(ent + 8u, 0u);
+    comp.hp = (comp.hp + comp.entry_dw) % (comp.entry_dw * comp.nent);
+    *dp.rdp_slot(comp.ring_id) = comp.hp;
+  }
+  assert(dptx.poll_completions(ctx, {}) == 1u);
+  assert(dptx.sta_tx_room_slots() == 512u);
+  assert(bus.regs.count(comp_shadow_addr) == 0u); /* coalesced, not yet written */
+  dptx.flush_comp_shadow(ctx);
+  assert(bus.regs.count(comp_shadow_addr) == 1u && bus.regs[comp_shadow_addr] == comp.tp);
+
+  dptx.teardown(ctx);
+  mon.teardown(ctx);
+  pass("WCN7850 RX A-MSDU propagation, MCC vdev suspend/resume & coalesced shadow flush");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3362,6 +3596,7 @@ int main(int argc, char **argv) {
   test_aligned_dma_large_page_free_and_trim_helpers();
   test_concurrent_sta_and_scan();
   test_concurrent_sta_failure_callbacks_and_awdl_continuity();
+  test_wcn7850_rx_amsdu_mcc_suspend_and_shadow_coalescing();
   test_stage3_e2e_simulation(fw_dir);
   std::printf("qcaradio_selftest: %d suites passed\n", g_passed);
   return 0;
