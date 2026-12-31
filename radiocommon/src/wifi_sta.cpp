@@ -2143,14 +2143,24 @@ void WifiStation::handle_eapol(const uint8_t *body, size_t len, bool encrypted) 
      * the one in use, which stays installed until message 4 has left
      * (Codex review #2: installing only in the Handshake state left the
      * firmware on the old key while the AP moved to the new one). */
+    /* IEEE 802.11-2020 12.7.6.2 / wpa_supplicant: if the AP retransmits 1/4
+     * with the same ANonce (higher replay counter) before 3/4 completes — e.g.
+     * during MCC channel-switch or concurrent AWDL vdev setup — reuse our
+     * existing SNonce and derived PTK so an in-flight 3/4 answering our first
+     * 2/4 still passes MIC verification. */
+    const bool same_m1_session =
+        _ptk_ready && !_ptk_installed && (_rekey == _keys_installed) &&
+        std::memcmp(_anonce, body + 17, 32) == 0;
     _rekey = _keys_installed;
     _rekey_since = _now;
     _install_at = 0;
     _ptk_installed = _m4_unsent = false;
-    std::memcpy(_anonce, body + 17, 32);
-    if (!crypto::random_bytes(_snonce, 32)) return fail("EAPOL nonce generation failed");
-    if (!derive_ptk(_anonce, _rekey ? _tptk : _ptk)) return;
-    _ptk_ready = true;
+    if (!same_m1_session) {
+      std::memcpy(_anonce, body + 17, 32);
+      if (!crypto::random_bytes(_snonce, 32)) return fail("EAPOL nonce generation failed");
+      if (!derive_ptk(_anonce, _rekey ? _tptk : _ptk)) return;
+      _ptk_ready = true;
+    }
     std::memcpy(_replay, replay, 8);
     _replay_valid = true;
     auto ies = _rsn_ie;
