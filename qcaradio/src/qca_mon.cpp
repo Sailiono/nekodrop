@@ -11,8 +11,10 @@ namespace qca {
 
 namespace {
 
+constexpr uint32_t kWmiCmdPdevSetParam = 0x4003u;
 constexpr uint32_t kWmiCmdPdevSetHwMode = 0x401Eu;
 constexpr uint32_t kWmiCmdPdevSetPromisc = 0x4033u;
+constexpr uint32_t kWmiPdevParamDynamicBw = 0x0Au;
 constexpr uint32_t kWmiCmdStartScan = 0x3001u;
 constexpr uint32_t kWmiCmdStopScan = 0x3002u;
 constexpr uint32_t kWmiCmdScanChanList = 0x3003u;
@@ -66,6 +68,7 @@ constexpr uint32_t kWmiTagStartScan = 0x4Du;
 constexpr uint32_t kWmiTagStopScan = 0x4Eu;
 constexpr uint32_t kWmiTagScanChanList = 0x4Fu;
 constexpr uint32_t kWmiTagChannel = 0x50u;
+constexpr uint32_t kWmiTagPdevSetParam = 0x52u;
 constexpr uint32_t kWmiTagVdevCreate = 0x56u;
 constexpr uint32_t kWmiTagVdevDelete = 0x57u;
 constexpr uint32_t kWmiTagVdevStart = 0x58u;
@@ -82,6 +85,9 @@ constexpr uint32_t kWmiTagBcnPrbInfo = 0x69u;
 constexpr uint32_t kWmiTagStaPowersaveMode = 0x6Cu;
 constexpr uint32_t kWmiTagVdevSetWmmParams = 0xC7u;
 constexpr uint32_t kWmiTagTdlsSetState = 0xC8u;
+constexpr uint32_t kWmiTagResmgrAdaptiveOcs = 0xCFu;
+constexpr uint32_t kWmiTagResmgrChanTimeQuota = 0xD0u;
+constexpr uint32_t kWmiTagResmgrChanLatency = 0xD1u;
 constexpr uint32_t kWmiTagVdevTxrxStreams = 0x19Bu;
 constexpr uint32_t kWmiTagMgmtTxSend = 0x1A6u;
 constexpr uint32_t kWmiTagMgmtTxCompl = 0x1A7u;
@@ -242,6 +248,14 @@ uint16_t vht80_center_freq_mhz(uint16_t freq_mhz) {
   if (chan >= 116 && chan <= 128) return 5610u;
   if (chan >= 132 && chan <= 144) return 5690u;
   if (chan >= 149 && chan <= 161) return 5775u;
+  return 0u;
+}
+
+uint16_t vht160_center_freq_mhz(uint16_t freq_mhz) {
+  if (freq_mhz < 5180u || ((freq_mhz - 5000u) % 5u) != 0u) return 0u;
+  const int chan = (static_cast<int>(freq_mhz) - 5000) / 5;
+  if (chan >= 36 && chan <= 64) return 5250u;
+  if (chan >= 100 && chan <= 128) return 5570u;
   return 0u;
 }
 
@@ -431,6 +445,49 @@ uint32_t build_wmi_vdev_set_param(uint8_t out[16], uint32_t vdev_id, uint32_t pa
   put32(p, param_id);
   put32(p, value);
   return 16u;
+}
+
+uint32_t build_wmi_pdev_set_param(uint8_t out[16], uint32_t pdev_id, uint32_t param_id,
+                                  uint32_t value) {
+  uint8_t *p = out;
+  put32(p, (kWmiTagPdevSetParam << 16) | 12u);
+  put32(p, pdev_id);
+  put32(p, param_id);
+  put32(p, value);
+  return 16u;
+}
+
+uint32_t build_wmi_resmgr_adaptive_ocs(uint8_t out[12], uint32_t pdev_id, bool enable) {
+  uint8_t *p = out;
+  put32(p, (kWmiTagResmgrAdaptiveOcs << 16) | 8u);
+  put32(p, enable ? 1u : 0u);
+  put32(p, pdev_id);
+  return 12u;
+}
+
+uint32_t build_wmi_resmgr_set_chan_time_quota(uint8_t out[28], uint32_t freq1_mhz,
+                                              uint32_t quota1_pct, uint32_t freq2_mhz,
+                                              uint32_t quota2_pct) {
+  uint8_t *p = out;
+  put32(p, (kWmiTagResmgrChanTimeQuota << 16) | 4u);
+  put32(p, 2u); /* num_chans */
+  put32(p, (kWmiTagArrayByte << 16) | 16u);
+  put32(p, freq1_mhz);
+  put32(p, quota1_pct);
+  put32(p, freq2_mhz);
+  put32(p, quota2_pct);
+  return 28u;
+}
+
+uint32_t build_wmi_resmgr_set_chan_latency(uint8_t out[20], uint32_t freq_mhz,
+                                           uint32_t latency_ms) {
+  uint8_t *p = out;
+  put32(p, (kWmiTagResmgrChanLatency << 16) | 4u);
+  put32(p, 1u); /* num_chans */
+  put32(p, (kWmiTagArrayByte << 16) | 8u);
+  put32(p, freq_mhz);
+  put32(p, latency_ms);
+  return 20u;
 }
 
 uint32_t build_wmi_vdev_down(uint8_t out[8], uint32_t vdev_id) {
@@ -808,6 +865,8 @@ bool decode_rx_desc_frame_ex(std::span<const uint8_t> buf, bool strip_raw_fcs,
 
   /* Extract WCN7850 msdu_end (base +8) & mpdu_start (base +152) crypto & rate metadata.
    * Exact field offsets verified against Linux ath12k wifi7/hal_rx_desc.h + hal_wcn7850.c. */
+  const uint16_t info5 = get16(buf.data() + 50u);
+  const bool first_msdu = (info5 & (1u << 12)) != 0u; /* RX_MSDU_END_INFO5_FIRST_MSDU */
   const uint32_t info12 = get32(buf.data() + 96u);
   const uint32_t phy_meta = get32(buf.data() + 108u);
   const uint32_t info13 = get32(buf.data() + 128u);
@@ -822,7 +881,8 @@ bool decode_rx_desc_frame_ex(std::span<const uint8_t> buf, bool strip_raw_fcs,
   meta_out.peer_id = sw_peer_id;
   meta_out.tid = static_cast<uint8_t>((mpdu_info2 >> 15) & 0x0Fu);
   meta_out.is_mcbc = (info13 & (1u << 2)) != 0u;
-  meta_out.decrypt_err = (info13 & ((1u << 28) | (1u << 29) | (1u << 30))) != 0u;
+  meta_out.decrypt_err =
+      (info13 & ((1u << 28) | (1u << 29) | (1u << 30) | (1u << 31))) != 0u;
   if (phy_meta >= 2412u && phy_meta <= 5885u) {
     meta_out.freq_mhz = static_cast<uint16_t>(phy_meta);
   }
@@ -831,11 +891,18 @@ bool decode_rx_desc_frame_ex(std::span<const uint8_t> buf, bool strip_raw_fcs,
       enc_valid ? static_cast<uint8_t>((mpdu_info2 >> 2) & 0x0Fu) : 7u /* OPEN */;
   meta_out.encrypt_type = enc_type;
   const uint32_t decrypt_code = (info14 >> 10) & 0x07u; /* 0 = RX_DESC_DECRYPT_STATUS_CODE_OK */
-  const bool was_encrypted = ((mpdu_info4 & (1u << 18)) != 0u) ||
-                             (rebuilt.size() >= 2u && (rebuilt[1] & 0x40u) != 0u);
-  if (was_encrypted && enc_type != 7u && !meta_out.decrypt_err && decrypt_code == 0u) {
+  const bool enc_required = (info13 & (1u << 24)) != 0u; /* RX_MSDU_END_INFO13_ENCRYPT_REQUIRED */
+  const bool fc_protected = (rebuilt.size() >= 2u && (rebuilt[1] & 0x40u) != 0u);
+  const bool was_encrypted = ((mpdu_info4 & (1u << 18)) != 0u) || fc_protected;
+  /* On WCN7850 hardware-deaggregated A-MSDUs, mpdu_start (enc_valid/enc_type) is only
+   * populated on first_msdu; continuation subframes carry ENCRYPT_REQUIRED and
+   * DECRYPT_STATUS_CODE_OK in msdu_end (matching ath12k_hal_rx_h_is_decrypted_wcn7850). */
+  const bool amsdu_cont_dec = (!first_msdu && !enc_valid && decap == 1u &&
+                               fc_protected && enc_required);
+  if (((was_encrypted && enc_type != 7u) || amsdu_cont_dec) &&
+      !meta_out.decrypt_err && decrypt_code == 0u) {
     meta_out.hw_decrypted = true;
-    const uint8_t key_id = static_cast<uint8_t>(mpdu_info5 & 0x03u);
+    const uint8_t key_id = enc_valid ? static_cast<uint8_t>(mpdu_info5 & 0x03u) : 0u;
     meta_out.crypto_hdr[0] = static_cast<uint8_t>(pn0 & 0xFFu);
     meta_out.crypto_hdr[1] = static_cast<uint8_t>((pn0 >> 8) & 0xFFu);
     meta_out.crypto_hdr[2] = 0u;
@@ -2049,6 +2116,14 @@ bool QcaMonSession::setup_vdev(PostReadyContext &ctx, uint16_t channel, MonVdevT
     if (ctx.send_wmi(kWmiCmdTdlsSetState, tbuf, tlen, "TDLS_SET_STATE(PASSIVE)")) {
       emit(log, "radio: mon: WMI_TDLS_SET_STATE(PASSIVE=1) sent");
     }
+  }
+
+  /* Match ath12k mac.c:9963: enable dynamic per-PPDU bandwidth fallback (160/80->40->20 MHz)
+   * so busy secondary channels do not stall wide-channel TXOPs. */
+  {
+    uint8_t dbw[16] = {};
+    build_wmi_pdev_set_param(dbw, 0u, kWmiPdevParamDynamicBw, 1u);
+    ctx.send_wmi(kWmiCmdPdevSetParam, dbw, 16u, "PDEV_SET_PARAM(DYNAMIC_BW=1)");
   }
 
   if (set_ba_mode || set_wmm_aggr) {

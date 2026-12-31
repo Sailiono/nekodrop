@@ -62,6 +62,11 @@ public:
   bool associated() const { return _associated; }
   uint16_t freq_mhz() const { return _freq_mhz; }
   uint16_t peer_id() const { return _peer_id; }
+  bool mcc_active() const { return _mcc_active; }
+  uint32_t mcc_sta_quota() const { return _mcc_sta_quota; }
+  bool take_kickout();
+  /* Dynamically shift 5G+5G MCC airtime quota between AWDL-idle (80/20) and AWDL-busy (50/50). */
+  void set_awdl_busy(bool busy);
   const QcaStationStats &stats() const { return _stats; }
 
   /* StaDevice interface. */
@@ -102,6 +107,9 @@ public:
   void sta_leave() override;
   const StaParams &sta_params() const override { return _params; }
   bool sta_he_capable() const override { return true; }
+  /* Keep RX A-MSDU off so WCN7850 REO delivers 100% hw-decrypted single MSDUs (undec=0). */
+  bool sta_rx_amsdu_capable() const override { return false; }
+  bool sta_160mhz_capable() const override { return true; }
 
 private:
   struct PendingGtk {
@@ -122,6 +130,7 @@ private:
   bool update_rx_ba_hw(unsigned tid, uint16_t ssn, uint16_t window);
   void poll_until(const volatile bool &flag, uint32_t timeout_ms);
   void choose_phy_mode(uint16_t freq_mhz, uint32_t &phy_mode_out, uint16_t &cf1_out) const;
+  void apply_mcc_policy(bool awdl_busy, bool initial);
 
   PostReadyContext &_ctx;
   QcaMonSession &_mon;
@@ -161,6 +170,11 @@ private:
   uint16_t _ast_hash = 0;
   bool _peer_mapped = false;
   bool _peer_unmapped = false;
+  bool _kicked_out = false;
+  bool _mcc_active = false;
+  bool _awdl_busy = false;
+  uint32_t _mcc_sta_quota = 50u;
+  uint16_t _mcc_awdl_freq = 0u;
 
   volatile bool _vdev_start_resp = false;
   uint32_t _vdev_start_status = 0xFFFFFFFFu;

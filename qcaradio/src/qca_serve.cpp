@@ -664,11 +664,13 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   uint64_t wifi_running_since_us = 0u;
   std::mutex tap_tx_mu;
   std::deque<std::vector<uint8_t>> tap_tx_q;
+  std::vector<std::vector<uint8_t>> tap_tx_free;
   HANDLE tap_tx_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   std::thread tap_thread;
 
   if (!cfg.sta_config_path.empty()) {
     StaConfig sta_cfg{};
+    sta_cfg.max_width = 160u; /* WCN7850 supports 5 GHz 160 MHz unless sta.conf caps width */
     std::string cfg_err;
     const bool loaded = sta_cfg.load(cfg.sta_config_path, cfg_err);
     /* The file holds the Wi-Fi password: remove immediately once read. */
@@ -707,19 +709,33 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
         emit(log, smsg);
         WifiStation *sta_ptr = wifi_sta.get();
         tap_thread = std::thread([&, sta_ptr]() {
+          SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
           std::vector<uint8_t> eth;
+          eth.reserve(2048u);
           while (!stopping()) {
             if (!sta_ptr->tap().read(eth, 100u)) {
               Sleep(5u);
               continue;
             }
             if (!eth.empty()) {
+              bool was_empty = false;
               {
                 std::lock_guard<std::mutex> lk(tap_tx_mu);
-                if (tap_tx_q.size() < 2048u) tap_tx_q.push_back(std::move(eth));
-                eth = std::vector<uint8_t>();
+                was_empty = tap_tx_q.empty();
+                if (tap_tx_q.size() < 2048u) {
+                  tap_tx_q.push_back(std::move(eth));
+                  if (!tap_tx_free.empty()) {
+                    eth = std::move(tap_tx_free.back());
+                    tap_tx_free.pop_back();
+                  } else {
+                    eth = std::vector<uint8_t>();
+                    eth.reserve(2048u);
+                  }
+                } else {
+                  eth.clear();
+                }
               }
-              if (tap_tx_ev) SetEvent(tap_tx_ev);
+              if (was_empty && tap_tx_ev) SetEvent(tap_tx_ev);
             }
           }
         });
@@ -1050,6 +1066,16 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
     return true;
   };
   bool ok = true;
+  uint64_t last_active_ms = 0u;
+  uint64_t prev_awdl_rx_cnt = 0u;
+  uint64_t last_awdl_peer_rx_ms = 0u;
+  uint64_t last_idle_psf_tx_ms = 0u;
+  uint64_t sta_burst_sample_ms = 0u;
+  uint64_t sta_burst_prev_bytes = 0u;
+  uint64_t sta_burst_until_ms = 0u;
+  uint64_t tx_psf_paced = 0u;
+  std::vector<std::vector<uint8_t>> local_tap;
+  local_tap.reserve(256u);
   HANDLE hi_res_timer = CreateWaitableTimerExW(
       nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
   auto sleep_1ms = [&]() {
@@ -1182,13 +1208,14 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
       finish_fw_scan();
     }
 
-    /* Drain TAP Ethernet frames into WifiStation with TX doorbell batching. */
+    /* Drain TAP Ethernet frames into WifiStation with TX doorbell batching and
+     * zero-alloc buffer recycling back to the TAP reader thread. */
     uint32_t sta_tx_work = 0u;
     if (wifi_sta) {
-      std::deque<std::vector<uint8_t>> local_tap;
+      local_tap.clear();
       {
         std::lock_guard<std::mutex> lk(tap_tx_mu);
-        for (int k = 0; k < 64 && !tap_tx_q.empty(); ++k) {
+        for (int k = 0; k < 256 && !tap_tx_q.empty(); ++k) {
           local_tap.push_back(std::move(tap_tx_q.front()));
           tap_tx_q.pop_front();
         }
@@ -1200,6 +1227,16 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
           ++sta_tx_work;
         }
         wifi_sta->flush_tx();
+        {
+          std::lock_guard<std::mutex> lk(tap_tx_mu);
+          for (auto &eth : local_tap) {
+            if (tap_tx_free.size() < 256u && eth.capacity() <= 4096u) {
+              eth.clear();
+              tap_tx_free.push_back(std::move(eth));
+            }
+          }
+        }
+        local_tap.clear();
       }
     }
 
@@ -1284,8 +1321,27 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
             if (data_tx_q.size() < max_data_tx_q) data_tx_q.push_back(std::move(q));
             else ++tx_qdrop;
           } else {
-            if (mgmt_tx_q.size() < kMaxMgmtTxQueue) mgmt_tx_q.push_back(std::move(q));
-            else ++tx_qdrop;
+            /* In 5G+5G MCC during a Wi-Fi burst with zero nearby AWDL peers, pace
+             * broadcast AWDL discovery Action frames (24 Hz -> 2 Hz) so WMI_MGMT_TX on
+             * vdev=0 does not yank the radio off the Wi-Fi channel mid-burst. Any
+             * incoming AWDL frame from an iPhone immediately restores full rate. */
+            const bool is_bcast_awdl_act =
+                (kind == AwdlFrameKind::ActionAwdl && q.frame.size() >= 10u &&
+                 (q.frame[4] & 0x01u) != 0u);
+            const bool no_recent_awdl_peer =
+                (last_awdl_peer_rx_ms == 0u ||
+                 (now_loop >= last_awdl_peer_rx_ms && now_loop - last_awdl_peer_rx_ms >= 5000u));
+            const bool wifi_burst_now = (sta_burst_until_ms > now_loop);
+            if (is_bcast_awdl_act && qca_sta && qca_sta->mcc_active() && wifi_burst_now &&
+                no_recent_awdl_peer && data_tx_q.empty() &&
+                last_idle_psf_tx_ms > 0u && now_loop >= last_idle_psf_tx_ms &&
+                now_loop - last_idle_psf_tx_ms < 500u) {
+              ++tx_psf_paced;
+            } else {
+              if (is_bcast_awdl_act) last_idle_psf_tx_ms = now_loop;
+              if (mgmt_tx_q.size() < kMaxMgmtTxQueue) mgmt_tx_q.push_back(std::move(q));
+              else ++tx_qdrop;
+            }
           }
         } else {
           ++tx_drop;
@@ -1464,6 +1520,46 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
         qca_sta->sta_transmit(ans.data(), ans.size(), r, (ans.size() >= 2u && (ans[1] & 0x40u) != 0u));
         ++did_tx;
       }
+      if (qca_sta->take_kickout()) {
+        emit(log, "radio: station: AP kickout received; triggering WifiStation rejoin");
+        wifi_sta->rejoin("firmware peer kickout");
+      }
+      /* Dynamically shift 5G+5G MCC airtime without mid-burst churn:
+       *  - 50/50 when AWDL data or an AWDL peer is active (4 s hold)
+       *  - steady 80/20 (35 ms latency) whenever AWDL is idle. */
+      const uint64_t now_mcc = ctx.bus.now_ms();
+      const auto &mst = mon.stats();
+      if (mst.awdl_action > 0u || mst.awdl_data > 0u) {
+        const uint64_t cur_awdl_rx_cnt = static_cast<uint64_t>(mst.awdl_action) + mst.awdl_data;
+        if (cur_awdl_rx_cnt != prev_awdl_rx_cnt) {
+          prev_awdl_rx_cnt = cur_awdl_rx_cnt;
+          last_awdl_peer_rx_ms = now_mcc;
+        }
+      }
+      if (sta_burst_sample_ms == 0u || now_mcc - sta_burst_sample_ms >= 250u) {
+        const uint64_t cur_sta_bytes = wifi_sta->rx_bytes() + wifi_sta->tx_bytes();
+        if (sta_burst_sample_ms != 0u && cur_sta_bytes >= sta_burst_prev_bytes &&
+            (cur_sta_bytes - sta_burst_prev_bytes) >= 65536u) {
+          sta_burst_until_ms = now_mcc + 1000u;
+        }
+        sta_burst_prev_bytes = cur_sta_bytes;
+        sta_burst_sample_ms = now_mcc;
+      }
+      const bool awdl_peer_active =
+          last_awdl_peer_rx_ms > 0u && now_mcc >= last_awdl_peer_rx_ms &&
+          now_mcc - last_awdl_peer_rx_ms < 4000u;
+      bool has_uc_awdl_data = false;
+      for (const ServeQueuedTx &q : data_tx_q) {
+        if (q.frame.size() >= 10u && (q.frame[4] & 0x01u) == 0u) {
+          has_uc_awdl_data = true;
+          break;
+        }
+      }
+      const bool awdl_busy =
+          has_uc_awdl_data || awdl_peer_active ||
+          (dp_tx_on && dptx.ready_peer_count() > 0u && last_data_ms > 0u &&
+           now_mcc >= last_data_ms && now_mcc - last_data_ms < 4000u);
+      qca_sta->set_awdl_busy(awdl_busy);
     }
 
     const uint64_t now = ctx.bus.now_ms();
@@ -1614,11 +1710,15 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
       if (wifi_sta && qca_sta) {
         const auto &ss = qca_sta->stats();
         const auto &rx = wifi_sta->rx_stats();
-        char wsb[320];
+        const auto ws = wifi_sta->tap().write_stats();
+        const uint64_t tw_avg = ws.writes ? (ws.total_us / ws.writes) : 0u;
+        char wsb[420];
         std::snprintf(wsb, sizeof(wsb),
-                      "radio: wifi: %s ch=%u tap_rx=%llu tap_tx=%llu sta_tx=%llu/%llu(ack=%llu,fail=%llu) "
-                      "sta_rx=%llu/%llu(dec=%llu,undec=%llu) ba=%u rate=%s",
+                      "radio: wifi: %s ch=%u w=%u tap_rx=%llu tap_tx=%llu "
+                      "sta_tx=%llu/%llu(ack=%llu,fail=%llu) sta_rx=%llu/%llu(dec=%llu,undec=%llu,amsdu=%llu) "
+                      "ba=%u rate=%s rx_r=m%u/b%u tap_w=%llu/%lluus(qm=%llu,drp=%llu) mcc=%u/%u psf_p=%llu",
                       wifi_sta->state_name(), qca_sta->sta_params().channel,
+                      qca_sta->sta_params().width,
                       static_cast<unsigned long long>(wifi_sta->rx_packets()),
                       static_cast<unsigned long long>(wifi_sta->tx_packets()),
                       static_cast<unsigned long long>(ss.tx_mgmt),
@@ -1629,10 +1729,24 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
                       static_cast<unsigned long long>(ss.rx_data),
                       static_cast<unsigned long long>(ss.rx_hw_dec),
                       static_cast<unsigned long long>(rx.undecrypted),
-                      ss.rx_ba_sessions, format_tx_rate_stats(ss.last_tx_rate).c_str());
+                      static_cast<unsigned long long>(rx.amsdu),
+                      ss.rx_ba_sessions, format_tx_rate_stats(ss.last_tx_rate).c_str(),
+                      static_cast<unsigned>(rx.last_rate_mcs),
+                      static_cast<unsigned>(rx.last_rate_width),
+                      static_cast<unsigned long long>(tw_avg),
+                      static_cast<unsigned long long>(ws.max_us),
+                      static_cast<unsigned long long>(ws.queued_max),
+                      static_cast<unsigned long long>(ws.drops),
+                      qca_sta->mcc_active() ? qca_sta->mcc_sta_quota() : 0u,
+                      qca_sta->mcc_active() ? (100u - qca_sta->mcc_sta_quota()) : 0u,
+                      static_cast<unsigned long long>(tx_psf_paced));
         log(wsb);
       }
     }
+    if (poll_work > 0u || tx_reqs > 0u || sta_tx_work > 0u || did_tx > 0u) {
+      last_active_ms = now;
+    }
+    const bool recently_active = (last_active_ms > 0u && now >= last_active_ms && now - last_active_ms < 100u);
     const bool has_immediate_queue_work =
         !mgmt_tx_q.empty() || !data_tx_q.empty() || (wifi_sta && wifi_sta->tx_pending());
     const bool has_pending_inflight =
@@ -1647,7 +1761,11 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
         const bool armed_shm = tx_ev ? pipe.arm_shm_tx_wait() : false;
         if (!tx_ev || armed_shm) {
           LARGE_INTEGER due{};
-          due.QuadPart = -10000LL * static_cast<LONGLONG>(wait_dec.wait_ms ? wait_dec.wait_ms : 1u);
+          if (recently_active && wait_dec.wait_ms <= 1u) {
+            due.QuadPart = -2000LL; /* 200 us burst polling for low RX/ACK latency */
+          } else {
+            due.QuadPart = -10000LL * static_cast<LONGLONG>(wait_dec.wait_ms ? wait_dec.wait_ms : 1u);
+          }
           if (SetWaitableTimer(hi_res_timer, &due, 0, nullptr, nullptr, FALSE)) {
             HANDLE waits[3]{};
             DWORD nwait = 0u;

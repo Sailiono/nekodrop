@@ -1125,6 +1125,29 @@ void test_mon_protocol_helpers() {
   assert(qca::decode_rx_desc_frame(rxbuf, true, out, decap));
   assert(decap == 1u && out.size() == 36u && out[0] == 0x08u && out[24] == 0xAAu);
 
+  /* Decode NATIVE_WIFI A-MSDU continuation subframe (first_msdu=0, enc_valid=0 in mpdu_start,
+   * ENCRYPT_REQUIRED=1 in msdu_end.info13, DECRYPT_STATUS_CODE_OK=0 in msdu_end.info14). */
+  rxbuf[400u + 1u] = 0x42u; /* Protected | FromDS */
+  const uint16_t info5_cont = (1u << 13); /* LAST_MSDU=1, FIRST_MSDU=0 */
+  std::memcpy(rxbuf.data() + 50u, &info5_cont, 2u);
+  const uint32_t info13_enc = (1u << 24); /* ENCRYPT_REQUIRED, no errors */
+  std::memcpy(rxbuf.data() + 128u, &info13_enc, 4u);
+  const uint32_t info14_ok = 0u; /* RX_DESC_DECRYPT_STATUS_CODE_OK */
+  std::memcpy(rxbuf.data() + 132u, &info14_ok, 4u);
+  qca::RxDescMeta meta_cont{};
+  assert(qca::decode_rx_desc_frame_ex(rxbuf, true, out, meta_cont));
+  assert(meta_cont.hw_decrypted && !meta_cont.decrypt_err && meta_cont.crypto_hdr[3] == 0x20u);
+  /* Reject continuation subframe when DECRYPT_ERR or non-OK decrypt status is signaled. */
+  const uint32_t info14_unprot = (1u << 10); /* UNPROTECTED_FRAME */
+  std::memcpy(rxbuf.data() + 132u, &info14_unprot, 4u);
+  assert(qca::decode_rx_desc_frame_ex(rxbuf, true, out, meta_cont));
+  assert(!meta_cont.hw_decrypted);
+  std::memcpy(rxbuf.data() + 132u, &info14_ok, 4u);
+  const uint32_t info13_err = (1u << 24) | (1u << 29); /* DECRYPT_ERR */
+  std::memcpy(rxbuf.data() + 128u, &info13_err, 4u);
+  assert(qca::decode_rx_desc_frame_ex(rxbuf, true, out, meta_cont));
+  assert(!meta_cont.hw_decrypted && meta_cont.decrypt_err);
+
   /* Parse WBM2SW_RXREL entries (both raw buf_addr_info and cookie-converted cc_rx). */
   uint8_t wbm[32] = {};
   const uint32_t ck = (256u << 9) | 42u;
@@ -3008,7 +3031,72 @@ void test_concurrent_sta_and_scan() {
     assert(g32(buf + 308u) == 0xFFFDu);
   }
 
-  pass("Concurrent Wi-Fi STA, HBS/SBS discovery, HE80 Wi-Fi 6 & WMI scan");
+  /* 9. 5 GHz 160 MHz (HE160/VHT160), WMI RESMGR MCC quota/latency, PDEV DYNAMIC_BW, and STA kickout. */
+  {
+    assert(qca::vht160_center_freq_mhz(5180u) == 5250u);
+    assert(qca::vht160_center_freq_mhz(5320u) == 5250u);
+    assert(qca::vht160_center_freq_mhz(5500u) == 5570u);
+    assert(qca::vht160_center_freq_mhz(5640u) == 5570u);
+    assert(qca::vht160_center_freq_mhz(5745u) == 0u);
+
+    uint8_t pdev[16] = {};
+    assert(qca::build_wmi_pdev_set_param(pdev, 0u, 0x0Au, 1u) == 16u);
+    assert(g32(pdev + 0u) == ((0x52u << 16) | 12u) && g32(pdev + 4u) == 0u &&
+           g32(pdev + 8u) == 0x0Au && g32(pdev + 12u) == 1u);
+
+    uint8_t ocs[12] = {};
+    assert(qca::build_wmi_resmgr_adaptive_ocs(ocs, 0u, true) == 12u);
+    assert(g32(ocs + 0u) == ((0xCFu << 16) | 8u) && g32(ocs + 4u) == 1u && g32(ocs + 8u) == 0u);
+
+    uint8_t qbuf[28] = {};
+    assert(qca::build_wmi_resmgr_set_chan_time_quota(qbuf, 5180u, 75u, 5745u, 25u) == 28u);
+    assert(g32(qbuf + 0u) == ((0xD0u << 16) | 4u) && g32(qbuf + 4u) == 2u);
+    assert(g32(qbuf + 8u) == ((0x11u << 16) | 16u));
+    assert(g32(qbuf + 12u) == 5180u && g32(qbuf + 16u) == 75u &&
+           g32(qbuf + 20u) == 5745u && g32(qbuf + 24u) == 25u);
+
+    uint8_t lbuf[20] = {};
+    assert(qca::build_wmi_resmgr_set_chan_latency(lbuf, 5180u, 30u) == 20u);
+    assert(g32(lbuf + 0u) == ((0xD1u << 16) | 4u) && g32(lbuf + 4u) == 1u);
+    assert(g32(lbuf + 8u) == ((0x11u << 16) | 8u) && g32(lbuf + 12u) == 5180u &&
+           g32(lbuf + 16u) == 30u);
+
+    /* HE160 2SS PEER_ASSOC: 2 WMI_TAG_HE_RATE_SET entries + peer_bw_rxnss_override. */
+    const std::array<uint8_t, 6> ap = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};
+    qca::StaPeerAssocSpec spec160{};
+    spec160.is_5ghz = true;
+    spec160.new_assoc = true;
+    spec160.assoc_id = 3u;
+    spec160.width_mhz = 160u;
+    spec160.ht = true;
+    spec160.vht = true;
+    spec160.mimo_2ss = true;
+    spec160.he = true;
+    spec160.he_phy = {0x0Cu /* 40/80 + 160 */, 0x20u /* LDPC */, 0u, 0u, 0u, 0u, 0u, 0u, 0x0Cu, 0u, 0u};
+    spec160.he_rx_mcs80 = 0xFFFAu;
+    spec160.he_rx_mcs160 = 0xFFF5u; /* 2SS MCS0-9 at 160 MHz */
+    uint8_t abuf[448] = {};
+    const uint32_t alen = qca::build_wmi_peer_assoc_sta(abuf, sizeof(abuf), 1u, ap, spec160);
+    /* 248 + 12 + 20 + 24 + (4 + 24) + 12 = 344 B. */
+    assert(alen == 344u);
+    assert((g32(abuf + 24u) & 0x40000000u) != 0u); /* WMI_PEER_160MHZ */
+    assert(g32(abuf + 60u) == 20u);                /* MODE_11AX_HE160 */
+    assert(g32(abuf + 80u) == 0x80000001u);        /* BW_NSS_MAP_ENABLE | (2SS-1) */
+    assert(g32(abuf + 144u) == 2u);                /* peer_he_mcs = 2 */
+    assert(g32(abuf + 304u) == ((0x12u << 16) | 24u));
+    assert(g32(abuf + 308u) == ((0x285u << 16) | 8u) && g32(abuf + 312u) == 0xFFFAu);
+    assert(g32(abuf + 320u) == ((0x285u << 16) | 8u) && g32(abuf + 324u) == 0xFFF5u);
+
+    /* sta_he::our_cap_element_160 + parse_cap round-trip for 160 MHz MCS map. */
+    uint8_t he160_ie[sta_he::kOurCapElement160Size] = {};
+    assert(sta_he::our_cap_element_160(he160_ie, true) == sta_he::kOurCapElement160Size);
+    sta_he::ApHe parsed{};
+    assert(sta_he::parse_cap(he160_ie + 3u, sizeof(he160_ie) - 3u, parsed));
+    assert((parsed.phy[0] & sta_he::kPhy0Width160In5) != 0u);
+    assert(parsed.rx_mcs80 == 0xFFFAu && parsed.rx_mcs160 == 0xFFFAu);
+  }
+
+  pass("Concurrent Wi-Fi STA, HBS/SBS, HE80/HE160, MCC ResMgr & WMI scan");
 }
 
 } // namespace

@@ -179,6 +179,7 @@ uint16_t channel_to_freq_mhz(uint16_t channel);
 uint8_t freq_mhz_to_channel(uint16_t freq_mhz);
 uint16_t ht40_center_freq_mhz(uint16_t freq_mhz);
 uint16_t vht80_center_freq_mhz(uint16_t freq_mhz);
+uint16_t vht160_center_freq_mhz(uint16_t freq_mhz);
 uint32_t ofdm_rate_code(uint32_t mbps); /* ATH12K_HW_RATE_CODE OFDM (0 if invalid) */
 uint32_t build_htt_lmac_sring_setup(uint8_t out[52], const LmacRing &r, uint32_t pdev,
                                     uint32_t ht_type, uint32_t ht_id, uint64_t rdp_pa,
@@ -197,6 +198,14 @@ uint32_t build_wmi_vdev_up(uint8_t out[40], uint32_t vdev_id, uint32_t aid,
                            const std::array<uint8_t, 6> &bssid);
 uint32_t build_wmi_vdev_set_param(uint8_t out[16], uint32_t vdev_id, uint32_t param_id,
                                   uint32_t value);
+uint32_t build_wmi_pdev_set_param(uint8_t out[16], uint32_t pdev_id, uint32_t param_id,
+                                  uint32_t value);
+uint32_t build_wmi_resmgr_adaptive_ocs(uint8_t out[12], uint32_t pdev_id, bool enable);
+uint32_t build_wmi_resmgr_set_chan_time_quota(uint8_t out[28], uint32_t freq1_mhz,
+                                              uint32_t quota1_pct, uint32_t freq2_mhz,
+                                              uint32_t quota2_pct);
+uint32_t build_wmi_resmgr_set_chan_latency(uint8_t out[20], uint32_t freq_mhz,
+                                           uint32_t latency_ms);
 uint32_t build_wmi_vdev_down(uint8_t out[8], uint32_t vdev_id);
 uint32_t build_wmi_vdev_stop(uint8_t out[8], uint32_t vdev_id);
 uint32_t build_wmi_vdev_delete(uint8_t out[8], uint32_t vdev_id);

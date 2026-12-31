@@ -58,9 +58,11 @@ constexpr uint32_t kMode11ngHt40 = 7u;
 constexpr uint32_t kMode11acVht20 = 8u;
 constexpr uint32_t kMode11acVht40 = 9u;
 constexpr uint32_t kMode11acVht80 = 10u;
+constexpr uint32_t kMode11acVht160 = 15u;
 constexpr uint32_t kMode11axHe20 = 16u;
 constexpr uint32_t kMode11axHe40 = 17u;
 constexpr uint32_t kMode11axHe80 = 18u;
+constexpr uint32_t kMode11axHe160 = 20u;
 constexpr uint32_t kMode11axHe20_2g = 21u;
 constexpr uint32_t kMode11axHe40_2g = 22u;
 
@@ -75,6 +77,8 @@ constexpr uint32_t kPeerFlagLdpc = 0x00010000u;
 constexpr uint32_t kPeerFlagVht = 0x02000000u;
 constexpr uint32_t kPeerFlag80Mhz = 0x04000000u;
 constexpr uint32_t kPeerFlagPmf = 0x08000000u;
+constexpr uint32_t kPeerFlag160Mhz = 0x40000000u;
+constexpr uint32_t kBwNssMapEnable = 0x80000000u;
 constexpr uint32_t kRcDs = 0x01u;
 constexpr uint32_t kRcCw40 = 0x02u;
 constexpr uint32_t kRcSgi = 0x04u;
@@ -465,33 +469,52 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
   const bool use_ht = spec.ht;
   const bool use_vht = spec.ht && spec.vht && spec.is_5ghz;
   const bool use_he = spec.ht && spec.he;
+  const bool use_160 = (use_vht || use_he) && spec.is_5ghz && spec.width_mhz >= 160u;
   uint32_t nss = (use_ht && spec.mimo_2ss) ? 2u : 1u;
   uint32_t he_mcs_map = 0xFFFFu;
+  uint32_t he_mcs160_map = 0xFFFFu;
+  uint32_t he_mcs_cnt = 0u;
   if (use_he) {
     const bool he_ldpc = (spec.he_phy[1] & 0x20u) != 0u;
     const uint32_t max_code = he_ldpc ? 2u : 1u; /* 2=MCS0-11, 1=MCS0-9 */
-    uint32_t map = 0xFFFFu;
-    uint32_t he_nss = 0u;
-    for (uint32_t s = 0u; s < nss; ++s) {
-      const uint32_t ap_code = (static_cast<uint32_t>(spec.he_rx_mcs80) >> (2u * s)) & 3u;
-      if (ap_code != 3u) {
-        const uint32_t code = std::min(ap_code, max_code);
-        map &= ~(3u << (2u * s));
-        map |= (code << (2u * s));
-        he_nss = s + 1u;
+    auto build_he_map = [&](uint16_t raw_map, uint32_t max_s, uint32_t &out_nss) -> uint32_t {
+      uint32_t map = 0xFFFFu;
+      out_nss = 0u;
+      for (uint32_t s = 0u; s < max_s; ++s) {
+        const uint32_t ap_code = (static_cast<uint32_t>(raw_map) >> (2u * s)) & 3u;
+        if (ap_code != 3u) {
+          const uint32_t code = std::min(ap_code, max_code);
+          map &= ~(3u << (2u * s));
+          map |= (code << (2u * s));
+          out_nss = s + 1u;
+        }
       }
-    }
+      return map;
+    };
+    uint32_t he_nss = 0u;
+    he_mcs_map = build_he_map(spec.he_rx_mcs80, nss, he_nss);
     if (he_nss == 0u) {
       /* Fallback: 1SS MCS 0-7 if caller passed default/unparsed 0xFFFF map. */
-      map = 0xFFFCu;
+      he_mcs_map = 0xFFFCu;
       he_nss = 1u;
     }
-    he_mcs_map = map;
     nss = he_nss;
+    he_mcs_cnt = 1u;
+    if (use_160) {
+      uint32_t he_nss160 = 0u;
+      const uint16_t raw160 = (spec.he_rx_mcs160 != 0xFFFFu) ? spec.he_rx_mcs160 : spec.he_rx_mcs80;
+      he_mcs160_map = build_he_map(raw160, nss, he_nss160);
+      if (he_nss160 == 0u) {
+        he_mcs160_map = he_mcs_map;
+      } else {
+        nss = std::min(nss, he_nss160);
+      }
+      he_mcs_cnt = 2u;
+    }
   }
   const uint32_t ht_bytes = use_ht ? (nss >= 2u ? 16u : 8u) : 0u;
   const uint32_t legacy_cnt = spec.is_5ghz ? 8u : 12u;
-  const uint32_t he_rate_bytes = use_he ? 12u : 0u;
+  const uint32_t he_rate_bytes = he_mcs_cnt * 12u;
   const uint32_t total_bytes =
       kFixedBytes + (4u + legacy_cnt) + (4u + ht_bytes) + 24u + (4u + he_rate_bytes) + 12u;
   if (cap < total_bytes) return 0u;
@@ -523,6 +546,7 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
   if (use_vht) pflags |= kPeerFlagVht;
   if (use_he) pflags |= kPeerFlagHe;
   if ((use_vht || use_he) && spec.is_5ghz && spec.width_mhz >= 80u) pflags |= kPeerFlag80Mhz;
+  if (use_160) pflags |= kPeerFlag160Mhz;
   put32_at(out + 24u, pflags);
   put32_at(out + 28u, 0x0411u); /* ESS | SHORT_PREAMBLE | SHORT_SLOT_TIME */
   put32_at(out + 32u, 10u);     /* peer_listen_intval */
@@ -530,14 +554,16 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
   uint32_t phy_mode = spec.is_5ghz ? kMode11a : kMode11g;
   if (use_he) {
     if (spec.is_5ghz) {
-      if (spec.width_mhz >= 80u) phy_mode = kMode11axHe80;
+      if (use_160) phy_mode = kMode11axHe160;
+      else if (spec.width_mhz >= 80u) phy_mode = kMode11axHe80;
       else if (spec.width_mhz >= 40u) phy_mode = kMode11axHe40;
       else phy_mode = kMode11axHe20;
     } else {
       phy_mode = (spec.width_mhz >= 40u) ? kMode11axHe40_2g : kMode11axHe20_2g;
     }
   } else if (use_vht) {
-    if (spec.width_mhz >= 80u) phy_mode = kMode11acVht80;
+    if (use_160) phy_mode = kMode11acVht160;
+    else if (spec.width_mhz >= 80u) phy_mode = kMode11acVht80;
     else if (spec.width_mhz >= 40u) phy_mode = kMode11acVht40;
     else phy_mode = kMode11acVht20;
   } else if (use_ht) {
@@ -574,6 +600,10 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
   }
   put32_at(out + 72u, legacy_cnt);
   put32_at(out + 76u, ht_bytes);
+  if (use_160) {
+    /* ath12k mac.c:2543,2854: ATH12K_BW_NSS_MAP_ENABLE | RX_NSS_160MHZ(nss - 1). */
+    put32_at(out + 80u, kBwNssMapEnable | ((nss > 0u ? (nss - 1u) : 0u) & 0x7u));
+  }
 
   if (use_he) {
     /* Exact struct wmi_peer_assoc_complete_cmd HE offsets (ath12k wmi.h:4150):
@@ -620,7 +650,7 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
     put32_at(out + 132u, get32(phy12 + 0u));
     put32_at(out + 136u, get32(phy12 + 4u));
     put32_at(out + 140u, get32(phy12 + 8u));
-    put32_at(out + 144u, 1u); /* peer_he_mcs = 1 (<=80 MHz) */
+    put32_at(out + 144u, he_mcs_cnt); /* 1 for <=80 MHz, 2 for 160 MHz */
     put32_at(out + 148u, he_mac1);
     put32_at(out + 152u, 0u);
   }
@@ -644,9 +674,11 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
   put32(p, (kTagVhtRateSet << 16) | 20u);
   if (use_vht) {
     const uint32_t mcs_map = (nss >= 2u) ? 0xFFFAu : 0xFFFEu;
-    const uint32_t max_rate = (spec.width_mhz >= 80u) ? (nss >= 2u ? 867u : 433u)
-                                                      : (spec.width_mhz >= 40u ? (nss >= 2u ? 400u : 200u)
-                                                                               : (nss >= 2u ? 173u : 86u));
+    const uint32_t max_rate =
+        use_160 ? (nss >= 2u ? 1733u : 867u)
+                : ((spec.width_mhz >= 80u) ? (nss >= 2u ? 867u : 433u)
+                                           : (spec.width_mhz >= 40u ? (nss >= 2u ? 400u : 200u)
+                                                                    : (nss >= 2u ? 173u : 86u)));
     put32(p, max_rate);
     put32(p, mcs_map);
     put32(p, max_rate);
@@ -662,6 +694,11 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
     put32(p, (kTagHeRateSet << 16) | 8u);
     put32(p, he_mcs_map);
     put32(p, he_mcs_map);
+    if (he_mcs_cnt >= 2u) {
+      put32(p, (kTagHeRateSet << 16) | 8u);
+      put32(p, he_mcs160_map);
+      put32(p, he_mcs160_map);
+    }
   }
   put32(p, (kTagArrayStruct << 16) | 0u);
   put32(p, (kTagArrayStruct << 16) | 0u);
@@ -831,9 +868,14 @@ bool QcaDpTxSession::init(PostReadyContext &ctx, uint32_t vdev_id, uint32_t pdev
     error = "TCL_DATA(24) or WBM2SW_TXCOMP(128) ring missing";
     return false;
   }
-  if (!ctx.dma.alloc(kNumSlots * kSlotBytes, 4096u, ctx.dma_limit, _tx_buf)) {
-    error = "DP TX DMA buffer pool alloc failed";
-    return false;
+  _num_slots = kNumSlots;
+  if (!ctx.dma.alloc(static_cast<size_t>(_num_slots) * kSlotBytes, 4096u, ctx.dma_limit, _tx_buf)) {
+    _num_slots = kFallbackSlots;
+    if (!ctx.dma.alloc(static_cast<size_t>(_num_slots) * kSlotBytes, 4096u, ctx.dma_limit,
+                       _tx_buf)) {
+      error = "DP TX DMA buffer pool alloc failed";
+      return false;
+    }
   }
   uint32_t off = 0u;
   for (uint32_t tid = 0; tid <= kReoNonQosTid; ++tid) {
@@ -847,7 +889,7 @@ bool QcaDpTxSession::init(PostReadyContext &ctx, uint32_t vdev_id, uint32_t pdev
     error = "DP REO queue desc alloc failed";
     return false;
   }
-  std::memset(_tx_buf.cpu, 0, kNumSlots * kSlotBytes);
+  std::memset(_tx_buf.cpu, 0, static_cast<size_t>(_num_slots) * kSlotBytes);
   std::memset(_reo_qdesc_buf.cpu, 0, qbytes);
   _xform_scratch.reserve(kSlotBytes);
 
@@ -870,7 +912,7 @@ bool QcaDpTxSession::init(PostReadyContext &ctx, uint32_t vdev_id, uint32_t pdev
                   _cfg.encrypt_open ? "open7" : "def0",
                   _cfg.force_11a ? "11a" : (_cfg.use_vht80 ? "vht80-2ss" : "ht20-2ss"),
                   _cfg.force_qos ? "on" : "off", _cfg.send_addba ? "on" : "off",
-                  kMaxPeers, kNumSlots, kTclRingId, kTxCompRingId);
+                  kMaxPeers, _num_slots, kTclRingId, kTxCompRingId);
     log(b);
   }
   return true;
@@ -1543,11 +1585,11 @@ DpSubmitResult QcaDpTxSession::submit_ex(PostReadyContext &ctx, std::span<const 
   }
   uint32_t msdu_id = _cur;
   uint32_t scanned = 0u;
-  while (scanned < kNumSlots && _slots[msdu_id].busy) {
-    msdu_id = (msdu_id + 1u) % kNumSlots;
+  while (scanned < _num_slots && _slots[msdu_id].busy) {
+    msdu_id = (msdu_id + 1u) % _num_slots;
     ++scanned;
   }
-  if (scanned >= kNumSlots) {
+  if (scanned >= _num_slots) {
     error = "dptx slots full";
     ++_stats.sub_busy;
     return DpSubmitResult::Busy;
@@ -1590,7 +1632,7 @@ DpSubmitResult QcaDpTxSession::submit_ex(PostReadyContext &ctx, std::span<const 
   s.first_ms = first_ms;
   s.ts_ms = now_ms;
   s.orig.assign(dot11_frame.begin(), dot11_frame.end());
-  _cur = (msdu_id + 1u) % kNumSlots;
+  _cur = (msdu_id + 1u) % _num_slots;
   peer.last_tx_ms = now_ms;
   ++_stats.sub;
   ++_stats.inflight;
@@ -1634,11 +1676,11 @@ DpSubmitResult QcaDpTxSession::submit_vdev_frame(PostReadyContext &ctx, uint32_t
   }
   uint32_t msdu_id = _cur;
   uint32_t scanned = 0u;
-  while (scanned < kNumSlots && _slots[msdu_id].busy) {
-    msdu_id = (msdu_id + 1u) % kNumSlots;
+  while (scanned < _num_slots && _slots[msdu_id].busy) {
+    msdu_id = (msdu_id + 1u) % _num_slots;
     ++scanned;
   }
-  if (scanned >= kNumSlots) {
+  if (scanned >= _num_slots) {
     error = "dptx slots full";
     return DpSubmitResult::Busy;
   }
@@ -1670,7 +1712,7 @@ DpSubmitResult QcaDpTxSession::submit_vdev_frame(PostReadyContext &ctx, uint32_t
   s.first_ms = now_ms;
   s.ts_ms = now_ms;
   s.orig.clear();
-  _cur = (msdu_id + 1u) % kNumSlots;
+  _cur = (msdu_id + 1u) % _num_slots;
   ++_stats.inflight;
   if (_stats.inflight > _stats.max_inflight) _stats.max_inflight = _stats.inflight;
   ++_pending_doorbell;
@@ -1713,13 +1755,13 @@ uint32_t QcaDpTxSession::poll_completions(PostReadyContext &ctx, const DpTxDoneF
   const uint32_t words = comp->entry_dw * comp->nent;
   const uint32_t hp = *ctx.dp.rdp_slot(comp->ring_id) % words;
   uint32_t processed = 0u;
-  int budget = 256;
+  int budget = 512;
   while (comp->tp != hp && budget-- > 0) {
     ++processed;
     const uint8_t *ent = comp->buf.cpu + static_cast<size_t>(comp->tp) * 4u;
     WbmTxComp tc{};
     parse_wbm_txcomp_entry(ent, tc);
-    if (tc.msdu_id < kNumSlots && _slots[tc.msdu_id].busy) {
+    if (tc.msdu_id < _num_slots && _slots[tc.msdu_id].busy) {
       Slot &s = _slots[tc.msdu_id];
       /* TQM completions use rel_src==0 (TQM) with tqm_reason==0 (FRAME_ACKED);
        * FW-inspected frames (EAPOL, multicast/broadcast) return rel_src==3 (FW)

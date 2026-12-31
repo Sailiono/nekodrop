@@ -153,6 +153,7 @@ struct StaPeerAssocSpec {
   std::array<uint8_t, 6> he_mac{};
   std::array<uint8_t, 11> he_phy{};
   uint16_t he_rx_mcs80 = 0xFFFFu;
+  uint16_t he_rx_mcs160 = 0xFFFFu;
   uint32_t he_op_params = 0u;
   std::array<uint8_t, 25> he_ppe{};
   uint8_t he_ppe_len = 0u;
@@ -199,7 +200,8 @@ using DpTxDoneFn = std::function<void(bool acked, uint32_t tqm_reason, uint8_t t
 class QcaDpTxSession {
 public:
   static constexpr uint32_t kMaxPeers = 4u;
-  static constexpr uint32_t kNumSlots = 512u;
+  static constexpr uint32_t kNumSlots = 1024u;
+  static constexpr uint32_t kFallbackSlots = 512u;
   static constexpr uint32_t kSlotBytes = 2048u;
   static constexpr uint32_t kTclRingId = 24u;
   static constexpr uint32_t kTclShadow = 12u;
@@ -220,7 +222,7 @@ public:
   void set_sta_tx_done_cb(std::function<void(bool acked, uint32_t tqm_reason, uint32_t rate_stats)> cb) {
     _sta_tx_done_cb = std::move(cb);
   }
-  bool has_tx_room() const { return _inited && _stats.inflight < (kNumSlots - 64u); }
+  bool has_tx_room() const { return _inited && _num_slots > 64u && _stats.inflight < (_num_slots - 64u); }
   DpSubmitResult submit_vdev_frame(PostReadyContext &ctx, uint32_t vdev_id, uint8_t bank_id,
                                    uint16_t ast_hash, std::span<const uint8_t> dot11_frame,
                                    uint64_t now_ms, std::string &error, const LogFn &log = {},
@@ -336,6 +338,7 @@ private:
   uint32_t _qdesc_off[17]{};
   uint32_t _peer_qdesc_stride = 0;
   std::array<Slot, kNumSlots> _slots{};
+  uint32_t _num_slots = kNumSlots;
   std::vector<uint8_t> _xform_scratch;
   uint32_t _cur = 0;
   uint32_t _pending_doorbell = 0;
