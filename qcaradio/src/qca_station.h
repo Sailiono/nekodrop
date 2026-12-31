@@ -64,11 +64,16 @@ public:
   uint16_t peer_id() const { return _peer_id; }
   bool mcc_active() const { return _mcc_active; }
   uint32_t mcc_sta_quota() const { return _mcc_sta_quota; }
+  enum class MccPriority : uint8_t { Wifi, Balanced, Awdl };
   bool take_kickout();
-  /* Dynamically shift 5G+5G MCC airtime quota between AWDL-idle (80/20) and AWDL-busy (50/50). */
-  void set_awdl_busy(bool busy);
+  /* Dynamically shift 5G+5G MCC quota & channel latency across Wifi (80/20),
+   * Balanced (50/50), and Awdl (20/80) modes. */
+  void set_mcc_priority(MccPriority prio);
+  void set_awdl_busy(bool busy) {
+    set_mcc_priority(busy ? MccPriority::Balanced : MccPriority::Wifi);
+  }
   void reapply_mcc_policy() {
-    if (_associated && _vdev_up) apply_mcc_policy(_awdl_busy, true);
+    if (_associated && _vdev_up) apply_mcc_policy(_mcc_priority, true);
   }
   const QcaStationStats &stats() const { return _stats; }
 
@@ -135,7 +140,7 @@ private:
   bool update_rx_ba_hw(unsigned tid, uint16_t ssn, uint16_t window);
   void poll_until(const volatile bool &flag, uint32_t timeout_ms);
   void choose_phy_mode(uint16_t freq_mhz, uint32_t &phy_mode_out, uint16_t &cf1_out) const;
-  void apply_mcc_policy(bool awdl_busy, bool initial);
+  void apply_mcc_policy(MccPriority prio, bool initial);
 
   PostReadyContext &_ctx;
   QcaMonSession &_mon;
@@ -177,7 +182,7 @@ private:
   bool _peer_unmapped = false;
   bool _kicked_out = false;
   bool _mcc_active = false;
-  bool _awdl_busy = false;
+  MccPriority _mcc_priority = MccPriority::Wifi;
   uint32_t _mcc_sta_quota = 50u;
   uint16_t _mcc_awdl_freq = 0u;
 

@@ -490,6 +490,20 @@ uint32_t build_wmi_resmgr_set_chan_latency(uint8_t out[20], uint32_t freq_mhz,
   return 20u;
 }
 
+uint32_t build_wmi_resmgr_set_chan_latency2(uint8_t out[28], uint32_t freq1_mhz,
+                                            uint32_t lat1_ms, uint32_t freq2_mhz,
+                                            uint32_t lat2_ms) {
+  uint8_t *p = out;
+  put32(p, (kWmiTagResmgrChanLatency << 16) | 4u);
+  put32(p, 2u); /* num_chans */
+  put32(p, (kWmiTagArrayByte << 16) | 16u);
+  put32(p, freq1_mhz);
+  put32(p, lat1_ms);
+  put32(p, freq2_mhz);
+  put32(p, lat2_ms);
+  return 28u;
+}
+
 uint32_t build_wmi_vdev_down(uint8_t out[8], uint32_t vdev_id) {
   uint8_t *p = out;
   put32(p, (kWmiTagVdevDown << 16) | 4u);
@@ -1964,6 +1978,8 @@ bool QcaMonSession::setup_vdev(PostReadyContext &ctx, uint16_t channel, MonVdevT
   _bssid = bssid;
   _send_bcn_tmpl = send_bcn_tmpl;
   _use_vht80 = use_vht80;
+  _set_ba_mode = set_ba_mode;
+  _set_wmm_aggr = set_wmm_aggr;
   _enable_tdls = enable_tdls;
   _sta_bcn_tu = sta_beacon_interval_tu ? sta_beacon_interval_tu : 100u;
   _vdev_suspended = false;
@@ -2390,7 +2406,27 @@ bool QcaMonSession::resume_vdev(PostReadyContext &ctx, const RxFrameFn &on_frame
   }
   _vdev_up = true;
 
+  auto pace_wmi_credits = [&]() {
+    const uint64_t t0 = ctx.bus.now_ms();
+    while (ctx.wmi_credits && ctx.wmi_credits() == 0u && !ctx.is_fw_crashed() &&
+           ctx.bus.now_ms() - t0 < 500u) {
+      poll(ctx, on_frame, log);
+      ctx.bus.sleep_ms(1u);
+    }
+  };
+  auto send_vdev_param = [&](uint32_t pid, uint32_t val, const char *name) {
+    pace_wmi_credits();
+    uint8_t bbuf[16] = {};
+    uint8_t *bp = bbuf;
+    put32(bp, (kWmiTagVdevSetParam << 16) | 12u);
+    put32(bp, 0u);
+    put32(bp, pid);
+    put32(bp, val);
+    ctx.send_wmi(kWmiCmdVdevSetParam, bbuf, 16u, name);
+  };
+
   if (_self_peer_created) {
+    pace_wmi_credits();
     uint8_t apbuf[24] = {};
     uint8_t *p = apbuf;
     put32(p, (kWmiTagPeerSetParam << 16) | 20u);
@@ -2402,6 +2438,7 @@ bool QcaMonSession::resume_vdev(PostReadyContext &ctx, const RxFrameFn &on_frame
     ctx.send_wmi(kWmiCmdPeerSetParam, apbuf, 24u, "PEER_AUTHORIZE(mcc-resume)");
   }
   {
+    pace_wmi_credits();
     uint8_t ps[12] = {};
     uint8_t *p = ps;
     put32(p, (kWmiTagStaPowersaveMode << 16) | 8u);
@@ -2409,21 +2446,49 @@ bool QcaMonSession::resume_vdev(PostReadyContext &ctx, const RxFrameFn &on_frame
     put32(p, 0u); /* WMI_STA_PS_MODE_DISABLED */
     ctx.send_wmi(kWmiCmdStaPowersaveMode, ps, 12u, "STA_POWERSAVE_MODE(mcc-resume)");
   }
-  {
-    uint8_t bbuf[16] = {};
-    uint8_t *bp = bbuf;
-    put32(bp, (kWmiTagVdevSetParam << 16) | 12u);
-    put32(bp, 0u);
-    put32(bp, kWmiVdevParamBeaconInterval);
-    put32(bp, _sta_bcn_tu);
-    ctx.send_wmi(kWmiCmdVdevSetParam, bbuf, 16u, "VDEV_SET_PARAM(mcc-resume BCN_INT)");
-  }
+  send_vdev_param(kWmiVdevParamBeaconInterval, _sta_bcn_tu, "VDEV_SET_PARAM(mcc-resume BCN_INT)");
   if (_enable_tdls) {
+    send_vdev_param(kWmiVdevParamEarlyRxAdjustEnable, 0u, "VDEV_SET_PARAM(mcc-resume EARLY_RX=0)");
+    send_vdev_param(kWmiVdevParamStaQuickKickout, 0u, "VDEV_SET_PARAM(mcc-resume QUICKKICKOUT=0)");
+    send_vdev_param(kWmiVdevParamRoamFwOffload, 0u, "VDEV_SET_PARAM(mcc-resume ROAM_OFFLOAD=0)");
+    send_vdev_param(kWmiVdevParamIsPowerCollapseAllowed, 0u,
+                    "VDEV_SET_PARAM(mcc-resume POWER_COLLAPSE=0)");
+    send_vdev_param(kWmiVdevParamIsAwakeOnTxrxEnabled, 1u,
+                    "VDEV_SET_PARAM(mcc-resume AWAKE_ON_TXRX=1)");
+    for (uint32_t bpid : {kWmiVdevParamBmissCountMax, kWmiVdevParamBmissFirstBcnt,
+                          kWmiVdevParamBmissFinalBcnt}) {
+      send_vdev_param(bpid, 255u, "VDEV_SET_PARAM(mcc-resume BMISS=255)");
+    }
+    pace_wmi_credits();
     uint8_t tbuf[68] = {};
     const uint32_t tlen = build_wmi_tdls_set_state(tbuf, 0u, 1u /* PASSIVE */);
     ctx.send_wmi(kWmiCmdTdlsSetState, tbuf, tlen, "TDLS_SET_STATE(mcc-resume)");
   }
-  if (_mgmt_rate_mbps != 0u) set_mgmt_rate(ctx, _mgmt_rate_mbps, log);
+  {
+    pace_wmi_credits();
+    uint8_t dbw[16] = {};
+    build_wmi_pdev_set_param(dbw, 0u, kWmiPdevParamDynamicBw, 1u);
+    ctx.send_wmi(kWmiCmdPdevSetParam, dbw, 16u, "PDEV_SET_PARAM(mcc-resume DYNAMIC_BW=1)");
+  }
+  if (_set_ba_mode || _set_wmm_aggr) {
+    send_vdev_param(kWmiVdevParamBaMode, 3u /* 256 */, "VDEV_SET_PARAM(mcc-resume BA_MODE=256)");
+  }
+  if (_set_wmm_aggr) {
+    pace_wmi_credits();
+    uint8_t wmm[124] = {};
+    const uint32_t wlen = build_wmi_vdev_set_wmm_params(wmm, 0u);
+    ctx.send_wmi(kWmiCmdVdevSetWmmParams, wmm, wlen, "VDEV_SET_WMM_PARAMS(mcc-resume)");
+    send_vdev_param(kWmiVdevParamAmpduPerAc, 0xFu, "VDEV_SET_PARAM(mcc-resume AMPDU_PER_AC)");
+    pace_wmi_credits();
+    uint8_t cbuf[20] = {};
+    const uint32_t clen = build_wmi_vdev_set_custom_aggr_size(cbuf, 0u, 64u, 64u, 0u);
+    ctx.send_wmi(kWmiCmdVdevSetCustomAggrSize, cbuf, clen,
+                 "VDEV_SET_CUSTOM_AGGR_SIZE(mcc-resume)");
+  }
+  if (_mgmt_rate_mbps != 0u) {
+    pace_wmi_credits();
+    set_mgmt_rate(ctx, _mgmt_rate_mbps, log);
+  }
   _vdev_suspended = false;
   emit(log, "radio: mon: vdev=0 resumed (MCC restored)");
   return true;

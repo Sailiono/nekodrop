@@ -56,9 +56,12 @@ constexpr uint32_t kVdevParamAmpduPerAc = 0x63u;
 constexpr uint32_t kVdevParamBaMode = 0x7Eu;
 constexpr uint32_t kVdevParamHeOps031 = 0x8003u;
 
-constexpr uint32_t kMccIdleStaQuotaPct = 80u; /* WMI_MCC_MAX_CHANNEL_QUOTA */
-constexpr uint32_t kMccBusyStaQuotaPct = 50u;
-constexpr uint32_t kMccStaLatencyMs = 30u; /* WMI_MCC_MIN_NON_ZERO_CHANNEL_LATENCY */
+constexpr uint32_t kMccWifiStaQuotaPct = 80u; /* WMI_MCC_MAX_CHANNEL_QUOTA */
+constexpr uint32_t kMccBalancedStaQuotaPct = 50u;
+constexpr uint32_t kMccAwdlStaQuotaPct = 20u; /* WMI_MCC_MIN_CHANNEL_QUOTA */
+constexpr uint32_t kMccFastLatencyMs = 30u;   /* WMI_MCC_MIN_NON_ZERO_CHANNEL_LATENCY */
+constexpr uint32_t kMccBalancedLatencyMs = 50u;
+constexpr uint32_t kMccRelaxedLatencyMs = 100u; /* matches 100 TU AP beacon interval */
 
 constexpr uint32_t kPeerParamAuthorize = 0x03u;
 constexpr uint32_t kPeerParamDefaultRouting = 0x13u;
@@ -770,7 +773,7 @@ bool QcaStation::sta_associated(uint16_t aid, uint8_t dtim_period) {
 
   _associated = true;
   _kicked_out = false;
-  apply_mcc_policy(_awdl_busy, true);
+  apply_mcc_policy(_mcc_priority, true);
   char msg[224];
   std::snprintf(msg, sizeof(msg),
                 "radio: sta: associated vdev=1 aid=%u dtim=%u freq=%u cf1=%u mode=%u width=%u "
@@ -792,7 +795,7 @@ bool QcaStation::take_kickout() {
   return true;
 }
 
-void QcaStation::apply_mcc_policy(bool awdl_busy, bool initial) {
+void QcaStation::apply_mcc_policy(MccPriority prio, bool initial) {
   const uint16_t awdl_freq = _mon.current_freq();
   const bool same_band_5g_mcc =
       _associated && _vdev_up && _freq_mhz >= 5000u && awdl_freq >= 5000u &&
@@ -805,23 +808,30 @@ void QcaStation::apply_mcc_policy(bool awdl_busy, bool initial) {
     _mcc_awdl_freq = 0u;
     return;
   }
-  const uint32_t want_quota = awdl_busy ? kMccBusyStaQuotaPct : kMccIdleStaQuotaPct;
+  uint32_t want_quota = kMccWifiStaQuotaPct;
+  uint32_t sta_lat_ms = kMccFastLatencyMs;
+  uint32_t awdl_lat_ms = kMccRelaxedLatencyMs;
+  if (prio == MccPriority::Balanced) {
+    want_quota = kMccBalancedStaQuotaPct;
+    sta_lat_ms = kMccBalancedLatencyMs;
+    awdl_lat_ms = kMccBalancedLatencyMs;
+  } else if (prio == MccPriority::Awdl) {
+    want_quota = kMccAwdlStaQuotaPct;
+    sta_lat_ms = kMccRelaxedLatencyMs;
+    awdl_lat_ms = kMccFastLatencyMs;
+  }
   if (!initial && _mcc_active && _mcc_sta_quota == want_quota && _mcc_awdl_freq == awdl_freq) {
     return;
   }
   if (initial || !_mcc_active) {
     send_vdev_param(kVdevParamMccRtsCtsProtection, 1u, "VDEV_PARAM(sta MCC_RTSCTS=1)");
-    /* Enable firmware adaptive OCS (resmgr) alongside our latency/quota hints; live
-     * WCN7850 5G+5G MCC benchmarks confirmed ADAPTIVE_OCS=1 significantly outperforms
-     * static OCS=0 under heavy bidirectional bursts (198 Mbps vs 160 Mbps UL,
-     * 66 Mbps vs 36 Mbps 4-stream DL, 10.7 ms vs 13.5 ms LAN ping). */
     uint8_t ocs[12] = {};
     build_wmi_resmgr_adaptive_ocs(ocs, 0u, true);
     _ctx.send_wmi(kWmiCmdResmgrAdaptiveOcs, ocs, sizeof(ocs), "RESMGR_ADAPTIVE_OCS(1)");
-    uint8_t lat[20] = {};
-    build_wmi_resmgr_set_chan_latency(lat, _freq_mhz, kMccStaLatencyMs);
-    _ctx.send_wmi(kWmiCmdResmgrSetChanLatency, lat, sizeof(lat), "RESMGR_SET_CHAN_LATENCY(sta)");
   }
+  uint8_t lat[28] = {};
+  build_wmi_resmgr_set_chan_latency2(lat, _freq_mhz, sta_lat_ms, awdl_freq, awdl_lat_ms);
+  _ctx.send_wmi(kWmiCmdResmgrSetChanLatency, lat, sizeof(lat), "RESMGR_SET_CHAN_LATENCY(mcc)");
   uint8_t qbuf[28] = {};
   build_wmi_resmgr_set_chan_time_quota(qbuf, _freq_mhz, want_quota, awdl_freq, 100u - want_quota);
   if (_ctx.send_wmi(kWmiCmdResmgrSetChanTimeQuota, qbuf, sizeof(qbuf),
@@ -830,19 +840,19 @@ void QcaStation::apply_mcc_policy(bool awdl_busy, bool initial) {
     _mcc_sta_quota = want_quota;
     _mcc_awdl_freq = awdl_freq;
     if (!initial) {
-      char mb[128];
+      char mb[144];
       std::snprintf(mb, sizeof(mb),
-                    "radio: sta: MCC quota %u/%u (sta=%u MHz awdl=%u MHz awdl_busy=%d)",
-                    want_quota, 100u - want_quota, _freq_mhz, awdl_freq, awdl_busy ? 1 : 0);
+                    "radio: sta: MCC quota %u/%u lat=%u/%ums (sta=%u MHz awdl=%u MHz)",
+                    want_quota, 100u - want_quota, sta_lat_ms, awdl_lat_ms, _freq_mhz, awdl_freq);
       log_msg(mb);
     }
   }
 }
 
-void QcaStation::set_awdl_busy(bool busy) {
-  _awdl_busy = busy;
+void QcaStation::set_mcc_priority(MccPriority prio) {
+  _mcc_priority = prio;
   if (_associated && _vdev_up) {
-    apply_mcc_policy(busy, false);
+    apply_mcc_policy(prio, false);
   }
 }
 
@@ -868,7 +878,7 @@ void QcaStation::ensure_peer_authorized() {
     _peer_authorized = true;
     /* Re-apply MCC policy now that VDEV_UP + handshake have completed and firmware
      * ResMgr is guaranteed to be in active MCC state. */
-    apply_mcc_policy(_awdl_busy, true);
+    apply_mcc_policy(_mcc_priority, true);
   }
 }
 

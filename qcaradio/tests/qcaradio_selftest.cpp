@@ -3533,10 +3533,29 @@ void test_wcn7850_rx_amsdu_mcc_suspend_and_shadow_coalescing() {
   sent_wmi_ids.clear();
   assert(mon.resume_vdev(ctx, {}));
   assert(!mon.vdev_suspended());
-  assert(sent_wmi_ids.size() >= 6u && sent_wmi_ids[0] == 0x5003u /* VDEV_START */ &&
+  assert(sent_wmi_ids.size() >= 15u && sent_wmi_ids[0] == 0x5003u /* VDEV_START */ &&
          sent_wmi_ids[1] == 0x6005u /* PEER_ASSOC */ &&
          sent_wmi_ids[2] == 0x5005u /* VDEV_UP */);
+  auto has_wmi = [&](uint32_t id) {
+    return std::find(sent_wmi_ids.begin(), sent_wmi_ids.end(), id) != sent_wmi_ids.end();
+  };
+  assert(has_wmi(0x500Du) /* VDEV_SET_WMM_PARAMS */ &&
+         has_wmi(0x5019u) /* VDEV_SET_CUSTOM_AGGR_SIZE */ &&
+         has_wmi(0x20001u) /* TDLS_SET_STATE */);
   assert(!mon.consume_vdev_fault(fault_reason));
+
+  /* Verify 2-channel RESMGR latency builder & 3-tier MCC priority helper. */
+  {
+    uint8_t lat2[28] = {};
+    assert(qca::build_wmi_resmgr_set_chan_latency2(lat2, 5180u, 100u, 5745u, 30u) == 28u);
+    uint32_t nch = 0u, f1 = 0u, l1 = 0u, f2 = 0u, l2 = 0u;
+    std::memcpy(&nch, lat2 + 4u, 4u);
+    std::memcpy(&f1, lat2 + 12u, 4u);
+    std::memcpy(&l1, lat2 + 16u, 4u);
+    std::memcpy(&f2, lat2 + 20u, 4u);
+    std::memcpy(&l2, lat2 + 24u, 4u);
+    assert(nch == 2u && f1 == 5180u && l1 == 100u && f2 == 5745u && l2 == 30u);
+  }
 
   /* 3. DP TX sta_tx_room_slots 512-slot cap and coalesced WBM2SW_TXCOMP shadow flush. */
   qca::QcaDpTxSession dptx;

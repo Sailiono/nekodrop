@@ -206,6 +206,9 @@ uint32_t build_wmi_resmgr_set_chan_time_quota(uint8_t out[28], uint32_t freq1_mh
                                               uint32_t quota2_pct);
 uint32_t build_wmi_resmgr_set_chan_latency(uint8_t out[20], uint32_t freq_mhz,
                                            uint32_t latency_ms);
+uint32_t build_wmi_resmgr_set_chan_latency2(uint8_t out[28], uint32_t freq1_mhz,
+                                            uint32_t lat1_ms, uint32_t freq2_mhz,
+                                            uint32_t lat2_ms);
 uint32_t build_wmi_vdev_down(uint8_t out[8], uint32_t vdev_id);
 uint32_t build_wmi_vdev_stop(uint8_t out[8], uint32_t vdev_id);
 uint32_t build_wmi_vdev_delete(uint8_t out[8], uint32_t vdev_id);
@@ -360,6 +363,8 @@ private:
   std::array<uint8_t, 6> _self_peer_mac{};
   bool _send_bcn_tmpl = false;
   bool _use_vht80 = false;
+  bool _set_ba_mode = false;
+  bool _set_wmm_aggr = false;
   uint16_t _cur_freq = 0;
   uint32_t _mgmt_rate_mbps = 0;
   uint32_t _mgmt_cur = 1;

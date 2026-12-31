@@ -904,7 +904,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   std::deque<ServePendingRetry> uc_retries;
   const uint32_t max_data_inflight = std::clamp<uint32_t>(cfg.data_inflight, 1u, 48u);
   constexpr size_t kMaxMgmtTxQueue = 64u;
-  const size_t max_data_tx_q = dp_tx_on ? 1024u : 128u;
+  const size_t max_data_tx_q = dp_tx_on ? 2048u : 128u;
   constexpr uint64_t kDataSlotStaleMs = 500u;
   constexpr uint8_t kMaxUcRetries = 8u;
   constexpr uint64_t kUcRetryDelayMs = 20u;
@@ -1116,6 +1116,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   uint64_t last_active_ms = 0u;
   uint64_t prev_awdl_rx_cnt = 0u;
   uint64_t last_awdl_peer_rx_ms = 0u;
+  uint64_t last_awdl_tx_data_ms = 0u;
   uint64_t last_idle_psf_tx_ms = 0u;
   uint64_t sta_burst_sample_ms = 0u;
   uint64_t sta_burst_prev_bytes = 0u;
@@ -1338,7 +1339,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
           got = true;
         }
       }
-      if (!got && pipe.pop_shm_tx(req.payload)) {
+      if (!got && data_tx_q.size() < max_data_tx_q && pipe.pop_shm_tx(req.payload)) {
         req.type = RADIO_LINK_TX;
         got = true;
       }
@@ -1428,6 +1429,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
                now_loop >= last_idle_psf_tx_ms && now_loop - last_idle_psf_tx_ms < 8000u)) {
             ++tx_psf_paced;
           } else if (kind == AwdlFrameKind::DataAwdl) {
+            if (!is_bcast_awdl) last_awdl_tx_data_ms = now_loop;
             ensure_awdl_resumed("awdl-data-tx");
             if (data_tx_q.size() < max_data_tx_q) data_tx_q.push_back(std::move(q));
             else ++tx_qdrop;
@@ -1651,6 +1653,9 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
       const bool awdl_peer_active =
           last_awdl_peer_rx_ms > 0u && now_mcc >= last_awdl_peer_rx_ms &&
           now_mcc - last_awdl_peer_rx_ms < 4000u;
+      const bool awdl_tx_active =
+          last_awdl_tx_data_ms > 0u && now_mcc >= last_awdl_tx_data_ms &&
+          now_mcc - last_awdl_tx_data_ms < 4000u;
       bool has_uc_awdl_data = false;
       for (const ServeQueuedTx &q : data_tx_q) {
         if (q.frame.size() >= 10u && (q.frame[4] & 0x01u) == 0u) {
@@ -1659,11 +1664,12 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
         }
       }
       const bool awdl_busy =
-          has_uc_awdl_data || awdl_peer_active ||
+          has_uc_awdl_data || awdl_tx_active || awdl_peer_active ||
           (dp_tx_on && dptx.ready_peer_count() > 0u && last_data_ms > 0u &&
            now_mcc >= last_data_ms && now_mcc - last_data_ms < 4000u);
+      const bool sta_active_burst = (sta_burst_until_ms > now_mcc);
       if (mon.vdev_suspended()) {
-        const bool burst_ended = (sta_burst_until_ms <= now_mcc);
+        const bool burst_ended = !sta_active_burst;
         const uint64_t susp_age =
             (vdev_suspended_since_ms > 0u && now_mcc >= vdev_suspended_since_ms)
                 ? (now_mcc - vdev_suspended_since_ms)
@@ -1679,7 +1685,11 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
           sta_heavy_burst_ticks = 0u;
         }
       } else {
-        qca_sta->set_awdl_busy(awdl_busy);
+        const QcaStation::MccPriority want_mcc =
+            !awdl_busy ? QcaStation::MccPriority::Wifi
+                       : (sta_active_burst ? QcaStation::MccPriority::Balanced
+                                           : QcaStation::MccPriority::Awdl);
+        qca_sta->set_mcc_priority(want_mcc);
         if (!vdev_suspend_disabled && qca_sta->mcc_active() && sta_heavy_burst_ticks >= 2u &&
             !awdl_busy && !scan_st.active && mgmt_tx_q.empty() && data_tx_q.empty() &&
             mon.mgmt_inflight() == 0u && (!dp_tx_on || dptx.ready_peer_count() == 0u) &&
@@ -1900,9 +1910,10 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
         dptx.flush_comp_shadow(ctx);
       }
       HANDLE tx_ev = pipe.shm_tx_event();
-      if (hi_res_timer && (tx_ev || tap_tx_ev)) {
-        const bool armed_shm = tx_ev ? pipe.arm_shm_tx_wait() : false;
-        if (!tx_ev || armed_shm) {
+      const bool want_shm_wake = (tx_ev != nullptr && data_tx_q.size() < max_data_tx_q);
+      if (hi_res_timer && (want_shm_wake || tap_tx_ev)) {
+        const bool armed_shm = want_shm_wake ? pipe.arm_shm_tx_wait() : false;
+        if (!want_shm_wake || armed_shm) {
           LARGE_INTEGER due{};
           if (recently_active && wait_dec.wait_ms <= 1u) {
             due.QuadPart = -2000LL; /* 200 us burst polling for low RX/ACK latency */
