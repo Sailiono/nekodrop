@@ -691,13 +691,23 @@ uint32_t parse_service_ready_ext2_sbs_freq(std::span<const uint8_t> body,
       /* 8th ARRAY_STRUCT (0-indexed #7) in WMI_SERVICE_READY_EXT2_EVENT carries
        * ath12k_wmi_dbs_or_sbs_cap_params { hw_mode_id, sbs_lower_band_end_freq }. */
       if (array_idx == 7u && len >= 8u) {
+        uint32_t mode_id = 0u;
+        uint32_t cutoff = 0u;
         if (len >= 12u && (get32_le(v) & 0xFFFFu) >= 8u && (get32_le(v) >> 16) != 0u &&
             4u + (get32_le(v) & 0xFFFFu) <= len) {
-          if (hw_mode_id_out) *hw_mode_id_out = get32_le(v + 4u);
-          return get32_le(v + 8u);
+          mode_id = get32_le(v + 4u);
+          cutoff = get32_le(v + 8u);
+        } else {
+          mode_id = get32_le(v + 0u);
+          cutoff = get32_le(v + 4u);
         }
-        if (hw_mode_id_out) *hw_mode_id_out = get32_le(v + 0u);
-        return get32_le(v + 4u);
+        /* Reject implausible cutoffs outside the 5 GHz band so firmware TLV layout
+         * shifts can never silently enable a bogus 5G+5G SBS split. */
+        if (cutoff >= 5000u && cutoff <= 6000u) {
+          if (hw_mode_id_out) *hw_mode_id_out = mode_id;
+          return cutoff;
+        }
+        return 0u;
       }
       ++array_idx;
     }

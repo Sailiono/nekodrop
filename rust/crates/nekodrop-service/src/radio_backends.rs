@@ -749,9 +749,11 @@ pub fn build_radio_launch_with_width(start: &RadioStart, width: i32) -> RadioLau
                 args.push("--country".to_string());
                 args.push(c.to_string());
             }
-            if let Some(sta) = &adapted.sta_conf {
-                args.push("--sta-config".to_string());
-                args.push(sta.clone());
+            if adapted.profile.capabilities.supports_concurrent_wifi {
+                if let Some(sta) = &adapted.sta_conf {
+                    args.push("--sta-config".to_string());
+                    args.push(sta.clone());
+                }
             }
             if let Some(inst) = adapted.instance_id.as_deref().filter(|s| !s.is_empty()) {
                 args.push("--instance".to_string());
@@ -1900,6 +1902,27 @@ mod tests {
         let no_sta = plan(qca, 44, "ZZ", None, true, true, true, true, true, false);
         assert_launch(&no_sta, "nekodrop-radio-qca.exe", &["44", "--width", "80"]);
         assert_eq!(no_sta.awdl_he80_override, Some(false));
+
+        // E0F7105B and 80001EAC keep on-demand behavior and strip --sta-config.
+        for ondemand_id in [
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B&REV_01\4&1",
+            r"PCI\VEN_17CB&DEV_1107&SUBSYS_80001EAC&REV_01\4&1",
+        ] {
+            let od = match_active(ondemand_id).expect("verified on-demand WCN7850 board");
+            assert!(!od.capabilities.supports_concurrent_wifi, "{ondemand_id}");
+            assert_eq!(supported_options(&od), RadioOptions::NONE, "{ondemand_id}");
+            let mut s = RadioStart::new(od, 6);
+            s.country = "US".into();
+            s.sta_conf = Some(r"C:\run\sta.conf".into());
+            s.instance_id = Some(ondemand_id.into());
+            let od_launch = build_radio_launch(&s);
+            assert_launch(
+                &od_launch,
+                "nekodrop-radio-qca.exe",
+                &["149", "--width", "80", "--country", "US", "--instance", ondemand_id],
+            );
+            assert_eq!(od_launch.awdl_he80_override, Some(false));
+        }
     }
 
     #[test]

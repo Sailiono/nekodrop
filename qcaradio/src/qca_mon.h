@@ -243,7 +243,8 @@ bool parse_wbm_rxrel_entry(std::span<const uint8_t> ent, bool &cc_out, uint32_t 
                            uint32_t &err_code_out, uint32_t &cookie_out, uint64_t &pa_out,
                            bool &single_msdu_out, bool &cont_out);
 bool parse_wmi_mgmt_rx_event(std::span<const uint8_t> body, std::span<const uint8_t> &frame_out,
-                             uint16_t &freq_mhz, int8_t &rssi_dbm);
+                             uint16_t &freq_mhz, int8_t &rssi_dbm,
+                             uint32_t *rx_status_out = nullptr);
 
 class QcaMonSession {
 public:

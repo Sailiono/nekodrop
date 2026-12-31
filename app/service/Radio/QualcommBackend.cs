@@ -48,7 +48,7 @@ public sealed class QcaWcn7850Chip : IChipModule
             yield return "--country";
             yield return c;
         }
-        if (!string.IsNullOrEmpty(s.StaConf))
+        if (s.Profile.Capabilities.SupportsConcurrentWifi && !string.IsNullOrEmpty(s.StaConf))
         {
             yield return "--sta-config";
             yield return s.StaConf;

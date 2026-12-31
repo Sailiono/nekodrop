@@ -537,6 +537,62 @@ ServeWaitDecision decide_serve_wait(uint32_t poll_work, uint32_t tx_reqs, uint32
   return {ServeWaitKind::TimedWait, 1u};
 }
 
+void attach_sta_dptx_callbacks(QcaDpTxSession &dptx, std::unique_ptr<QcaStation> &qca_sta) {
+  dptx.set_htt_fallback_cb([&qca_sta](std::span<const uint8_t> body) {
+    if (qca_sta) qca_sta->on_htt_event(body);
+  });
+  dptx.set_sta_tx_done_cb([&qca_sta](bool acked, uint32_t reason, uint32_t rate_stats) {
+    if (qca_sta) qca_sta->on_tx_done(acked, reason, rate_stats);
+  });
+}
+
+void detach_sta_dptx_callbacks(QcaDpTxSession &dptx, std::unique_ptr<QcaStation> &qca_sta) {
+  dptx.set_htt_fallback_cb({});
+  dptx.set_sta_tx_done_cb({});
+  qca_sta.reset();
+}
+
+bool start_concurrent_sta_session(PostReadyContext &ctx, QcaDpTxSession &dptx,
+                                  const std::string &sta_config_path,
+                                  std::unique_ptr<QcaStation> &qca_sta,
+                                  std::unique_ptr<::WifiStation> &wifi_sta,
+                                  ::StaConfig &loaded_cfg_out, bool &fw_crashed_out,
+                                  const LogFn &log) {
+  fw_crashed_out = false;
+  StaConfig sta_cfg{};
+  sta_cfg.max_width = 160u; /* WCN7850 supports 5 GHz 160 MHz unless sta.conf caps width */
+  std::string cfg_err;
+  const bool loaded = sta_cfg.load(sta_config_path, cfg_err);
+  /* The file holds the Wi-Fi password: remove immediately once read. */
+  DeleteFileA(sta_config_path.c_str());
+  if (!loaded) {
+    emit(log, "radio: station config: " + cfg_err);
+    emit(log, "radio: event: wifi failed");
+    detach_sta_dptx_callbacks(dptx, qca_sta);
+    return false;
+  }
+  if (!qca_sta) return false;
+  sta_cfg.block_ack = true;
+  /* Default the STA air MAC to the card's factory MAC (distinct from AWDL's locally
+   * administered self_mac) so the AP and WCN7850 MAC filter never see OpenVPN's 00:FF TAP MAC. */
+  if (!sta_cfg.has_mac) {
+    std::memcpy(sta_cfg.mac, ctx.hw_mac.data(), 6u);
+    sta_cfg.has_mac = true;
+  }
+  auto sta_log = [log](const std::string &line) { emit(log, "radio: " + line); };
+  wifi_sta = std::make_unique<WifiStation>(*qca_sta, sta_log);
+  if (!wifi_sta->start(sta_cfg, cfg_err)) {
+    emit(log, "radio: station: " + cfg_err);
+    emit(log, "radio: event: wifi failed");
+    wifi_sta.reset();
+    detach_sta_dptx_callbacks(dptx, qca_sta);
+    fw_crashed_out = ctx.is_fw_crashed && ctx.is_fw_crashed();
+    return false;
+  }
+  loaded_cfg_out = std::move(sta_cfg);
+  return true;
+}
+
 bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
                      std::atomic<bool> &stop_flag, std::string &error, const LogFn &log) {
   if (channel_to_freq_mhz(cfg.channel) == 0u) {
@@ -643,10 +699,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
     }
   });
   if (dp_tx_on && qca_sta) {
-    dptx.set_htt_fallback_cb([&](std::span<const uint8_t> body) { qca_sta->on_htt_event(body); });
-    dptx.set_sta_tx_done_cb([&](bool acked, uint32_t reason, uint32_t rate_stats) {
-      qca_sta->on_tx_done(acked, reason, rate_stats);
-    });
+    attach_sta_dptx_callbacks(dptx, qca_sta);
   }
 
   /* All firmware, CE, DP, RX, DP-TX, and STA DMA rings are permanently allocated by this point;
@@ -670,76 +723,55 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
 
   if (!cfg.sta_config_path.empty()) {
     StaConfig sta_cfg{};
-    sta_cfg.max_width = 160u; /* WCN7850 supports 5 GHz 160 MHz unless sta.conf caps width */
-    std::string cfg_err;
-    const bool loaded = sta_cfg.load(cfg.sta_config_path, cfg_err);
-    /* The file holds the Wi-Fi password: remove immediately once read. */
-    DeleteFileA(cfg.sta_config_path.c_str());
-    if (!loaded) {
-      emit(log, "radio: station config: " + cfg_err);
-      emit(log, "radio: event: wifi failed");
-      qca_sta.reset();
-    } else if (qca_sta) {
-      sta_cfg.block_ack = true;
-      /* Default the STA air MAC to the card's factory MAC (distinct from AWDL's locally
-       * administered self_mac) so the AP and WCN7850 MAC filter never see OpenVPN's 00:FF TAP MAC. */
-      if (!sta_cfg.has_mac) {
-        std::memcpy(sta_cfg.mac, ctx.hw_mac.data(), 6u);
-        sta_cfg.has_mac = true;
+    bool sta_fw_crashed = false;
+    if (!start_concurrent_sta_session(ctx, dptx, cfg.sta_config_path, qca_sta, wifi_sta,
+                                      sta_cfg, sta_fw_crashed, log)) {
+      if (sta_fw_crashed) {
+        if (tap_tx_ev) CloseHandle(tap_tx_ev);
+        error = "firmware crashed during station start" + ctx.diag_suffix();
+        return false;
       }
-      auto sta_log = [&](const std::string &line) { emit(log, "radio: " + line); };
-      wifi_sta = std::make_unique<WifiStation>(*qca_sta, sta_log);
-      if (!wifi_sta->start(sta_cfg, cfg_err)) {
-        emit(log, "radio: station: " + cfg_err);
-        emit(log, "radio: event: wifi failed");
-        wifi_sta.reset();
-        qca_sta.reset();
-        if (ctx.is_fw_crashed()) {
-          error = "firmware crashed during station start" + ctx.diag_suffix();
-          return false;
-        }
-      } else {
-        char smsg[192];
-        std::snprintf(smsg, sizeof(smsg),
-                      "radio: station: joining \"%s\" on ch=%u beside AWDL ch=%u (%s)",
-                      sta_cfg.ssid.c_str(), sta_cfg.channel, cfg.channel,
-                      sta_cfg.channel <= 14u ? "DBS 2.4G+5G"
-                                             : (sta_cfg.channel == cfg.channel ? "same-channel"
-                                                                               : "MCC 5G+5G"));
-        emit(log, smsg);
-        WifiStation *sta_ptr = wifi_sta.get();
-        tap_thread = std::thread([&, sta_ptr]() {
-          SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-          std::vector<uint8_t> eth;
-          eth.reserve(2048u);
-          while (!stopping()) {
-            if (!sta_ptr->tap().read(eth, 100u)) {
-              Sleep(5u);
-              continue;
-            }
-            if (!eth.empty()) {
-              bool was_empty = false;
-              {
-                std::lock_guard<std::mutex> lk(tap_tx_mu);
-                was_empty = tap_tx_q.empty();
-                if (tap_tx_q.size() < 2048u) {
-                  tap_tx_q.push_back(std::move(eth));
-                  if (!tap_tx_free.empty()) {
-                    eth = std::move(tap_tx_free.back());
-                    tap_tx_free.pop_back();
-                  } else {
-                    eth = std::vector<uint8_t>();
-                    eth.reserve(2048u);
-                  }
-                } else {
-                  eth.clear();
-                }
-              }
-              if (was_empty && tap_tx_ev) SetEvent(tap_tx_ev);
-            }
+    } else {
+      char smsg[192];
+      std::snprintf(smsg, sizeof(smsg),
+                    "radio: station: joining \"%s\" on ch=%u beside AWDL ch=%u (%s)",
+                    sta_cfg.ssid.c_str(), sta_cfg.channel, cfg.channel,
+                    sta_cfg.channel <= 14u ? "DBS 2.4G+5G"
+                                           : (sta_cfg.channel == cfg.channel ? "same-channel"
+                                                                             : "MCC 5G+5G"));
+      emit(log, smsg);
+      WifiStation *sta_ptr = wifi_sta.get();
+      tap_thread = std::thread([&, sta_ptr]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        std::vector<uint8_t> eth;
+        eth.reserve(2048u);
+        while (!stopping()) {
+          if (!sta_ptr->tap().read(eth, 100u)) {
+            Sleep(5u);
+            continue;
           }
-        });
-      }
+          if (!eth.empty()) {
+            bool was_empty = false;
+            {
+              std::lock_guard<std::mutex> lk(tap_tx_mu);
+              was_empty = tap_tx_q.empty();
+              if (tap_tx_q.size() < 2048u) {
+                tap_tx_q.push_back(std::move(eth));
+                if (!tap_tx_free.empty()) {
+                  eth = std::move(tap_tx_free.back());
+                  tap_tx_free.pop_back();
+                } else {
+                  eth = std::vector<uint8_t>();
+                  eth.reserve(2048u);
+                }
+              } else {
+                eth.clear();
+              }
+            }
+            if (was_empty && tap_tx_ev) SetEvent(tap_tx_ev);
+          }
+        }
+      });
     }
   }
 
@@ -750,6 +782,8 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
     if (tap_thread.joinable()) tap_thread.join();
     if (tap_tx_ev) CloseHandle(tap_tx_ev);
     if (wifi_sta) wifi_sta->stop();
+    wifi_sta.reset();
+    detach_sta_dptx_callbacks(dptx, qca_sta);
     if (dp_tx_on) dptx.teardown(ctx, log);
     mon.teardown(ctx, log);
     return false;
@@ -1100,6 +1134,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
     }
     scan_st.scan_id = 0xA100u + ((scan_st.scan_id + 1u) & 0xFFu);
     ++scan_st.req_id;
+    bss_map.clear();
     uint8_t sbuf[512] = {};
     const uint32_t slen = build_wmi_start_scan(
         sbuf, sizeof(sbuf), 0u, scan_st.scan_id, scan_st.req_id,
@@ -1793,6 +1828,8 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   if (reader.joinable()) reader.join();
   pipe.drop_client();
   if (wifi_sta) wifi_sta->stop();
+  wifi_sta.reset();
+  detach_sta_dptx_callbacks(dptx, qca_sta);
   if (ok) {
     if (scan_st.active) {
       uint8_t stbuf[24] = {};

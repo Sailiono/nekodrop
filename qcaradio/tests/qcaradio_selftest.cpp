@@ -13,6 +13,7 @@
 #include "qca_serve.h"
 #include "qca_regs.h"
 #include "proxy.h"
+#include "wifi_sta.h"
 
 extern "C" {
 #include "bhie.h"
@@ -30,7 +31,9 @@ extern "C" {
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -3099,6 +3102,247 @@ void test_concurrent_sta_and_scan() {
   pass("Concurrent Wi-Fi STA, HBS/SBS, HE80/HE160, MCC ResMgr & WMI scan");
 }
 
+void test_concurrent_sta_failure_callbacks_and_awdl_continuity() {
+  auto p32 = [](uint8_t *dst, uint32_t v) { std::memcpy(dst, &v, 4u); };
+  MockQcaBus bus;
+  SimMappedHost dma;
+  qca::DpRuntime dp{};
+  assert(dma.alloc(1024u, 4096u, 1ULL << 32, dp.rdp_buf));
+  std::memset(dp.rdp_buf.cpu, 0, 1024u);
+  auto add_ring = [&](const char *name, uint32_t id, uint32_t dw, uint32_t nent, uint32_t shadow,
+                      bool is_dst) {
+    qca::DpRing &r = dp.rings[dp.ring_count++];
+    r.name = name;
+    r.ring_id = id;
+    r.entry_dw = dw;
+    r.nent = nent;
+    r.shadow = shadow;
+    r.is_dst = is_dst;
+    assert(dma.alloc(static_cast<size_t>(dw) * nent * 4u, 4096u, 1ULL << 32, r.buf));
+    std::memset(r.buf.cpu, 0, r.buf.bytes);
+  };
+  add_ring("TCL_DATA", qca::QcaDpTxSession::kTclRingId, 8u, 64u, 12u, false);
+  add_ring("WBM2SW_TXCOMP", qca::QcaDpTxSession::kTxCompRingId, 8u, 64u, 21u, true);
+  add_ring("REO_CMD", qca::QcaDpTxSession::kReoCmdRingId, 12u, 16u, 8u, false);
+
+  WcnWmi wmi{};
+  qca::PostReadyContext ctx{bus, dma, dp, wmi};
+  ctx.hw_mac = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
+  uint32_t credits = 64u;
+  ctx.wmi_credits = [&]() -> uint32_t { return credits; };
+  ctx.is_fw_crashed = []() { return false; };
+  ctx.diag_suffix = []() { return std::string(); };
+  ctx.poll_ce = [](const std::function<void(uint32_t, std::span<const uint8_t>)> &) {};
+  ctx.send_wmi = [&](uint32_t, const void *, size_t, const char *) -> bool {
+    if (credits == 0u) return false;
+    --credits;
+    return true;
+  };
+
+  qca::QcaMonSession mon;
+  qca::QcaDpTxSession dptx;
+  qca::DpTxConfig dcfg{};
+  dcfg.encrypt_open = true;
+  dcfg.use_vht80 = true;
+  dcfg.peer_type = 2u;
+  std::string err;
+  assert(dptx.init(ctx, 0u, 0u, dcfg, err));
+
+  qca::DpRing *tcl = dp.find_ring(qca::QcaDpTxSession::kTclRingId);
+  qca::DpRing *comp = dp.find_ring(qca::QcaDpTxSession::kTxCompRingId);
+  assert(tcl && comp);
+  auto drain_tcl = [&]() { *dp.rdp_slot(tcl->ring_id) = tcl->hp; };
+  auto push_comp = [&](uint32_t msdu_id, uint32_t rel_src, uint32_t tqm_reason) {
+    uint8_t *ent = comp->buf.cpu + static_cast<size_t>(comp->hp) * 4u;
+    std::memset(ent, 0, 32u);
+    p32(ent + 4u, (5u << 8) | ((msdu_id << 2) << 12));
+    p32(ent + 8u, (rel_src & 7u) | (tqm_reason << 13));
+    p32(ent + 20u, 0x9435u);
+    comp->hp = (comp->hp + comp->entry_dw) % (comp->entry_dw * comp->nent);
+    *dp.rdp_slot(comp->ring_id) = comp->hp;
+  };
+  auto send_htt_peer_map = [&](uint8_t vdev_id, const std::array<uint8_t, 6> &mac, uint16_t pid) {
+    uint8_t pmap[16] = {};
+    p32(pmap + 0u, 0x1Eu | (static_cast<uint32_t>(vdev_id) << 8) | (static_cast<uint32_t>(pid) << 16));
+    const uint32_t ml = static_cast<uint32_t>(mac[0]) | (static_cast<uint32_t>(mac[1]) << 8) |
+                        (static_cast<uint32_t>(mac[2]) << 16) | (static_cast<uint32_t>(mac[3]) << 24);
+    const uint32_t mh = static_cast<uint32_t>(mac[4]) | (static_cast<uint32_t>(mac[5]) << 8) |
+                        (static_cast<uint32_t>(pid + 10u) << 16);
+    p32(pmap + 4u, ml);
+    p32(pmap + 8u, mh);
+    p32(pmap + 12u, pid);
+    dptx.on_htt_event(pmap);
+  };
+  auto send_htt_peer_unmap = [&](uint16_t pid) {
+    uint8_t pum[4] = {};
+    p32(pum, 0x1Fu | (static_cast<uint32_t>(pid) << 16));
+    dptx.on_htt_event(pum);
+  };
+
+  /* Bring up one AWDL peer on vdev=0 so we can verify AWDL keeps running after STA failures. */
+  const std::array<uint8_t, 6> awdl_peer = {0x4A, 0xC8, 0xEA, 0x3B, 0xDA, 0x2C};
+  const std::array<uint8_t, 6> ap_bssid = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+  bus.clock_ms = 500u;
+  assert(!dptx.ensure_peer(awdl_peer, bus.clock_ms));
+  dptx.tick(ctx, bus.clock_ms, true);
+  send_htt_peer_map(0u, awdl_peer, 11u);
+  for (int t = 0; t < 3; ++t) {
+    credits = 64u;
+    dptx.tick(ctx, bus.clock_ms, true);
+  }
+  {
+    uint8_t ac[16] = {};
+    p32(ac + 0u, (0x1B2u << 16) | 12u);
+    p32(ac + 4u, 0u);
+    std::memcpy(ac + 8u, awdl_peer.data(), 6u);
+    dptx.on_wmi_event(0x6006u, ac);
+  }
+  credits = 64u;
+  dptx.tick(ctx, bus.clock_ms, true);
+  assert(dptx.ready_for(awdl_peer));
+
+  std::vector<uint8_t> sta_fr(40u, 0x33u);
+  sta_fr[0] = 0x08u; sta_fr[1] = 0x01u;
+  std::memcpy(sta_fr.data() + 4u, ap_bssid.data(), 6u);
+  std::vector<uint8_t> awdl_fr(48u, 0x5Au);
+  awdl_fr[0] = 0x08u; awdl_fr[1] = 0x00u;
+  std::memcpy(awdl_fr.data() + 4u, awdl_peer.data(), 6u);
+
+  uint32_t next_slot = 0u;
+  uint32_t awdl_acked = 0u;
+  uint32_t awdl_noack = 0u;
+  auto submit_and_verify_awdl = [&]() {
+    assert(dptx.submit_ex(ctx, awdl_fr, 0u, bus.clock_ms, bus.clock_ms, err) == qca::DpSubmitResult::Ok);
+    dptx.flush_doorbell(ctx);
+    drain_tcl();
+    push_comp(next_slot++, 0u /* TQM */, 0u /* ACKED */);
+    const uint32_t done = dptx.poll_completions(
+        ctx, [&](bool acked, uint32_t, uint8_t, uint32_t, uint8_t, uint64_t,
+                 std::span<const uint8_t>) {
+          if (acked) ++awdl_acked;
+          else ++awdl_noack;
+        });
+    assert(done == 1u && dptx.stats().inflight == 0u);
+  };
+
+  /* 1. Config-load failure after callbacks installed + pending STA TX: detach cleanly, ignore late
+   *    STA HTT & TX completions without dereferencing reset qca_sta, and keep AWDL running. */
+  {
+    auto qca_sta = std::make_unique<qca::QcaStation>(ctx, mon, dptx);
+    assert(qca_sta->init(err));
+    qca::attach_sta_dptx_callbacks(dptx, qca_sta);
+    assert(dptx.submit_vdev_frame(ctx, qca::QcaStation::kStaVdevId, qca::QcaStation::kStaOpenBankId,
+                                  1u, sta_fr, bus.clock_ms, err, {}, 1u) == qca::DpSubmitResult::Ok);
+    dptx.flush_doorbell(ctx);
+    drain_tcl();
+    const uint32_t sta_slot = next_slot++;
+
+    std::unique_ptr<WifiStation> wifi_sta;
+    StaConfig loaded{};
+    bool fw_crashed = true;
+    assert(!qca::start_concurrent_sta_session(
+        ctx, dptx, "C:\\nonexistent_nekodrop_selftest_sta_missing.conf", qca_sta, wifi_sta,
+        loaded, fw_crashed));
+    assert(!fw_crashed && !qca_sta && !wifi_sta);
+
+    /* Deliver late STA HTT events and late STA TX completion after qca_sta was reset. */
+    send_htt_peer_map(qca::QcaStation::kStaVdevId, ap_bssid, 77u);
+    send_htt_peer_unmap(77u);
+    push_comp(sta_slot, 3u /* FW */, 0u /* OK */);
+    assert(dptx.poll_completions(ctx, [&](bool, uint32_t, uint8_t, uint32_t, uint8_t, uint64_t,
+                                          std::span<const uint8_t>) { assert(false); }) == 1u);
+    assert(dptx.stats().inflight == 0u);
+    submit_and_verify_awdl();
+    assert(awdl_acked == 1u && awdl_noack == 0u);
+  }
+
+  /* 2. WifiStation::start() failure (valid sta.conf syntax with bad PSK hex fails inside start()
+   *    before touching any TAP device): temp sta.conf is removed, callbacks detached, late STA
+   *    completions are harmless, and AWDL continues running. */
+  {
+    char tmp_dir[MAX_PATH] = {};
+    assert(GetTempPathA(MAX_PATH, tmp_dir) > 0u);
+    const std::string bad_conf =
+        std::string(tmp_dir) + "nekodrop_qca_selftest_bad_psk_" +
+        std::to_string(GetCurrentProcessId()) + ".conf";
+    {
+      std::ofstream out(bad_conf, std::ios::binary | std::ios::trunc);
+      assert(out.good());
+      out << "ssid=TestNet\n"
+          << "bssid=02:11:22:33:44:55\n"
+          << "channel=36\n"
+          << "psk=not_64_hex_digits\n";
+    }
+
+    auto qca_sta = std::make_unique<qca::QcaStation>(ctx, mon, dptx);
+    assert(qca_sta->init(err));
+    qca::attach_sta_dptx_callbacks(dptx, qca_sta);
+    assert(dptx.submit_vdev_frame(ctx, qca::QcaStation::kStaVdevId, qca::QcaStation::kStaOpenBankId,
+                                  1u, sta_fr, bus.clock_ms, err, {}, 1u) == qca::DpSubmitResult::Ok);
+    dptx.flush_doorbell(ctx);
+    drain_tcl();
+    const uint32_t sta_slot = next_slot++;
+
+    std::unique_ptr<WifiStation> wifi_sta;
+    StaConfig loaded{};
+    bool fw_crashed = true;
+    assert(!qca::start_concurrent_sta_session(ctx, dptx, bad_conf, qca_sta, wifi_sta, loaded,
+                                              fw_crashed));
+    assert(!fw_crashed && !qca_sta && !wifi_sta);
+    assert(GetFileAttributesA(bad_conf.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+    /* Deliver late STA HTT events and late STA TX completion after station-start failure. */
+    send_htt_peer_map(qca::QcaStation::kStaVdevId, ap_bssid, 78u);
+    send_htt_peer_unmap(78u);
+    push_comp(sta_slot, 0u /* TQM */, 0u /* ACKED */);
+    assert(dptx.poll_completions(ctx, [&](bool, uint32_t, uint8_t, uint32_t, uint8_t, uint64_t,
+                                          std::span<const uint8_t>) { assert(false); }) == 1u);
+    assert(dptx.stats().inflight == 0u);
+    submit_and_verify_awdl();
+    assert(awdl_acked == 2u && awdl_noack == 0u);
+  }
+
+  /* 3. Defensive invocation guard: even if qca_sta is reset directly without detaching first,
+   *    attached callbacks safely no-op on late completions and AWDL continues uninterrupted. */
+  {
+    auto qca_sta = std::make_unique<qca::QcaStation>(ctx, mon, dptx);
+    assert(qca_sta->init(err));
+    qca::attach_sta_dptx_callbacks(dptx, qca_sta);
+    assert(dptx.submit_vdev_frame(ctx, qca::QcaStation::kStaVdevId, qca::QcaStation::kStaOpenBankId,
+                                  1u, sta_fr, bus.clock_ms, err, {}, 1u) == qca::DpSubmitResult::Ok);
+    dptx.flush_doorbell(ctx);
+    drain_tcl();
+    const uint32_t sta_slot = next_slot++;
+    qca_sta.reset();
+
+    send_htt_peer_map(qca::QcaStation::kStaVdevId, ap_bssid, 79u);
+    push_comp(sta_slot, 3u /* FW */, 0u /* OK */);
+    assert(dptx.poll_completions(ctx, [&](bool, uint32_t, uint8_t, uint32_t, uint8_t, uint64_t,
+                                          std::span<const uint8_t>) { assert(false); }) == 1u);
+    qca::detach_sta_dptx_callbacks(dptx, qca_sta);
+    submit_and_verify_awdl();
+    assert(awdl_acked == 3u && awdl_noack == 0u);
+  }
+
+  /* 4. AWDL vdev=0 completions with rel_src=3 (FW) must NOT be treated as ACKed (preserve retry). */
+  {
+    assert(dptx.submit_ex(ctx, awdl_fr, 0u, bus.clock_ms, bus.clock_ms, err) == qca::DpSubmitResult::Ok);
+    dptx.flush_doorbell(ctx);
+    drain_tcl();
+    push_comp(next_slot++, 3u /* FW */, 0u);
+    const uint32_t done = dptx.poll_completions(
+        ctx, [&](bool acked, uint32_t, uint8_t, uint32_t, uint8_t, uint64_t,
+                 std::span<const uint8_t>) {
+          if (acked) ++awdl_acked;
+          else ++awdl_noack;
+        });
+    assert(done == 1u && awdl_acked == 3u && awdl_noack == 1u);
+  }
+
+  dptx.teardown(ctx);
+  pass("Concurrent STA nonfatal failure callback lifetime & AWDL continuity");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3117,6 +3361,7 @@ int main(int argc, char **argv) {
   test_serve_and_dptx_robustness();
   test_aligned_dma_large_page_free_and_trim_helpers();
   test_concurrent_sta_and_scan();
+  test_concurrent_sta_failure_callbacks_and_awdl_continuity();
   test_stage3_e2e_simulation(fw_dir);
   std::printf("qcaradio_selftest: %d suites passed\n", g_passed);
   return 0;

@@ -1017,7 +1017,7 @@ bool parse_wbm_rxrel_entry(std::span<const uint8_t> ent, bool &cc_out, uint32_t 
 }
 
 bool parse_wmi_mgmt_rx_event(std::span<const uint8_t> body, std::span<const uint8_t> &frame_out,
-                             uint16_t &freq_mhz, int8_t &rssi_dbm) {
+                             uint16_t &freq_mhz, int8_t &rssi_dbm, uint32_t *rx_status_out) {
   const uint8_t *hdr = nullptr;
   const uint8_t *frame = nullptr;
   uint32_t frame_len = 0;
@@ -1040,6 +1040,7 @@ bool parse_wmi_mgmt_rx_event(std::span<const uint8_t> body, std::span<const uint
   const uint32_t buf_len = get32(hdr + 16u);
   const uint32_t fl = std::min(buf_len, frame_len);
   if (fl < 24u) return false;
+  if (rx_status_out) *rx_status_out = get32(hdr + 20u);
   const int32_t rssi = static_cast<int32_t>(get32(hdr + 44u));
   freq_mhz = static_cast<uint16_t>(get32(hdr + 64u) & 0xFFFFu);
   rssi_dbm = static_cast<int8_t>(std::clamp<int32_t>(rssi, -127, 127));
@@ -1267,10 +1268,13 @@ void QcaMonSession::handle_wmi_event(uint32_t id, std::span<const uint8_t> body,
     std::span<const uint8_t> fr;
     uint16_t freq = 0;
     int8_t rssi = 0;
-    if (parse_wmi_mgmt_rx_event(body, fr, freq, rssi)) {
+    uint32_t mgmt_status = 0;
+    if (parse_wmi_mgmt_rx_event(body, fr, freq, rssi, &mgmt_status)) {
       ++_stats.wmi_mgmt_rx;
       RxFrame rf{fr, freq, rssi, 0u, RxFrameSource::WmiMgmt};
-      if (fr.size() >= 2u && (fr[1] & 0x40u) != 0u) rf.hw_decrypted = true;
+      /* Mark protected WMI management frames hardware-decrypted only when firmware
+       * reported clean RX status (no CRC/decrypt/MIC/key-cache-miss error bits). */
+      if (fr.size() >= 2u && (fr[1] & 0x40u) != 0u && mgmt_status == 0u) rf.hw_decrypted = true;
       account_frame(rf);
       if (on_frame) on_frame(rf);
     } else {

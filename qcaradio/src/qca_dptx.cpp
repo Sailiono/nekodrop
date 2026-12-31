@@ -1764,9 +1764,12 @@ uint32_t QcaDpTxSession::poll_completions(PostReadyContext &ctx, const DpTxDoneF
     if (tc.msdu_id < _num_slots && _slots[tc.msdu_id].busy) {
       Slot &s = _slots[tc.msdu_id];
       /* TQM completions use rel_src==0 (TQM) with tqm_reason==0 (FRAME_ACKED);
-       * FW-inspected frames (EAPOL, multicast/broadcast) return rel_src==3 (FW)
-       * with HTT_TX_WBM_COMP_INFO0_STATUS==0 (OK) in the same bits [16:13]. */
-      const bool acked = ((tc.rel_src == 0u || tc.rel_src == 3u) && tc.tqm_reason == 0u);
+       * STA FW-inspected frames (EAPOL, multicast/broadcast) return rel_src==3 (FW)
+       * with HTT_TX_WBM_COMP_INFO0_STATUS==0 (OK) in the same bits [16:13]. Keep
+       * AWDL vdev completions strictly on rel_src==0 so FW drops still retry. */
+      const bool acked =
+          ((tc.rel_src == 0u || (s.vdev_id != _vdev_id && tc.rel_src == 3u)) &&
+           tc.tqm_reason == 0u);
       ++_stats.done;
       if (acked) {
         ++_stats.acked;

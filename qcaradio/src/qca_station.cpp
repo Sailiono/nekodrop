@@ -588,8 +588,11 @@ bool QcaStation::sta_join(const StaParams &p) {
                     _mon.current_freq(), freq);
       log_msg(hb);
       if (!_mon.set_hw_mode(_ctx, want_mode, _log)) {
-        log_msg("radio: sta: PDEV_SET_HW_MODE(0x" + std::to_string(want_mode) +
-                ") declined/timed out; continuing in current HW mode");
+        char fb[128];
+        std::snprintf(fb, sizeof(fb),
+                      "radio: sta: PDEV_SET_HW_MODE(0x%X) declined/timed out; continuing in current HW mode",
+                      want_mode);
+        log_msg(fb);
       }
     }
   }
@@ -941,7 +944,7 @@ bool QcaStation::install_key_hw(bool group, unsigned key_idx, std::span<const ui
       PendingGtk gtk = _pending_gtk;
       _pending_gtk.valid = false;
       if (!install_key_hw(true, gtk.key_idx, {gtk.key.data(), gtk.key_len}, gtk.suite, gtk.rsc)) {
-        return false;
+        log_msg("radio: sta: cached GTK install failed after PTK; continuing with peer authorize");
       }
     }
     ensure_peer_authorized();

@@ -12,12 +12,18 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <vector>
 
+struct StaConfig;
+class WifiStation;
+
 namespace qca {
+
+class QcaStation;
 
 struct StdinCommand {
   enum class Kind : uint8_t {
@@ -201,6 +207,18 @@ ServeWaitDecision decide_serve_wait(uint32_t poll_work, uint32_t tx_reqs, uint32
 /* Pure helper: classify AP security string from beacon/probe-response IEs
  * matching NekoDropService's `event: bss` format. */
 std::string format_bss_security(std::span<const uint8_t> ies, uint16_t capability);
+
+/* Bind QcaStation callbacks onto QcaDpTxSession with null-safe guards, and detach them
+ * when concurrent STA setup fails or tears down so late HTT / TX completions never
+ * dereference a reset QcaStation while AWDL keeps running. */
+void attach_sta_dptx_callbacks(QcaDpTxSession &dptx, std::unique_ptr<QcaStation> &qca_sta);
+void detach_sta_dptx_callbacks(QcaDpTxSession &dptx, std::unique_ptr<QcaStation> &qca_sta);
+bool start_concurrent_sta_session(PostReadyContext &ctx, QcaDpTxSession &dptx,
+                                  const std::string &sta_config_path,
+                                  std::unique_ptr<QcaStation> &qca_sta,
+                                  std::unique_ptr<::WifiStation> &wifi_sta,
+                                  ::StaConfig &loaded_cfg_out, bool &fw_crashed_out,
+                                  const LogFn &log = {});
 
 /* Blocks until stop_flag becomes true, run_seconds expires, or firmware crashes. */
 bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,

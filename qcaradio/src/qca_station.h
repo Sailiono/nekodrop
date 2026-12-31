@@ -86,13 +86,13 @@ public:
     (void)key_id;
     (void)key;
     (void)rsc;
-    return true;
+    return false;
   }
   bool sta_set_igtk256(unsigned key_id, const uint8_t *key, uint64_t rsc) override {
     (void)key_id;
     (void)key;
     (void)rsc;
-    return true;
+    return false;
   }
   bool sta_rate_control() override { return true; }
   bool sta_tlc() const override { return true; }
