@@ -2793,13 +2793,45 @@ void test_concurrent_sta_and_scan() {
     assert(sta.sta_join(sp));
     assert(sta.active() && sta.peer_id() == 42u);
 
+    assert(sta.sta_he_capable());
     sp.ht = true;
     sp.vht = true;
     sp.mimo = true;
     sp.width = 80u;
+    sp.he = true;
+    sp.ap_he.cap = true;
+    sp.ap_he.op = true;
+    sp.ap_he.mac[0] = 0x01u;
+    sp.ap_he.phy[0] = 0x04u;
+    sp.ap_he.phy[1] = 0x20u;
+    sp.ap_he.rx_mcs80 = 0xFFFAu;
+    sp.ap_he.op_params = 0x15003FF4u;
     sta.sta_join_update(sp);
+    wmi_log.clear();
     assert(sta.sta_associated(5u, 1u));
     assert(sta.associated());
+    {
+      bool saw_he_restart = false, saw_he_assoc = false, saw_heops_param = false;
+      for (const auto &c : wmi_log) {
+        if (c.id == 0x5004u && c.body.size() >= 140u) {
+          /* VDEV_RESTART: he_ops at off 84, channel info (phy_mode) at off 132. */
+          if (g32(c.body.data() + 84u) == 0x15003FF4u &&
+              (g32(c.body.data() + 132u) & 0x3Fu) == 18u) {
+            saw_he_restart = true;
+          }
+        } else if (c.id == 0x6005u && c.body.size() >= 320u) {
+          if ((g32(c.body.data() + 24u) & 0x00000400u) != 0u &&
+              g32(c.body.data() + 60u) == 18u && g32(c.body.data() + 144u) == 1u) {
+            saw_he_assoc = true;
+          }
+        } else if (c.id == 0x5008u && c.body.size() >= 16u) {
+          if (g32(c.body.data() + 8u) == 0x8003u && g32(c.body.data() + 12u) == 0x15003FF4u) {
+            saw_heops_param = true;
+          }
+        }
+      }
+      assert(saw_he_restart && saw_he_assoc && saw_heops_param);
+    }
     assert(sta.sta_set_mfp(true));
 
     /* WCN7850 quirk: GTK before PTK must be cached and installed right after PTK. */
@@ -2836,7 +2868,147 @@ void test_concurrent_sta_and_scan() {
     dptx.teardown(ctx);
   }
 
-  pass("Concurrent Wi-Fi STA & WMI scan (WMI keys/scan, HW-decrypt CCMP hdr, PMF mgmt IV, full QcaStation mock)");
+  /* 7. HBS/SBS hardware mode discovery, priority selection, and HW_MODE_TRANSITION formatting. */
+  {
+    /* Fallback to DBS (1) when no dual-MAC modes are advertised. */
+    uint32_t cfg = 0u;
+    assert(qca::pick_dual_mac_hw_mode({}, &cfg) == 1u && cfg == 1u);
+    assert(qca::pick_dual_mac_hw_mode({{0u, 1u, 0u}}, &cfg) == 1u && cfg == 1u);
+
+    /* Priority: DBS_OR_SBS(5) > DBS_SBS(4) > SBS(3) > DBS(1). */
+    const std::vector<qca::HwModeCap> m_dbs = {{0u, 1u, 0u}, {1u, 3u, 1u}};
+    assert(qca::pick_dual_mac_hw_mode(m_dbs, &cfg) == 1u && cfg == 1u);
+    const std::vector<qca::HwModeCap> m_sbs = {{0u, 1u, 0u}, {1u, 3u, 1u}, {7u, 3u, 3u}};
+    assert(qca::pick_dual_mac_hw_mode(m_sbs, &cfg) == 7u && cfg == 3u);
+    const std::vector<qca::HwModeCap> m_all = {
+        {0u, 1u, 0u}, {1u, 3u, 1u}, {7u, 3u, 3u}, {9u, 7u, 4u}, {0xAu, 3u, 5u}};
+    assert(qca::pick_dual_mac_hw_mode(m_all, &cfg) == 0xAu && cfg == 5u);
+
+    /* Parse WMI_SERVICE_READY_EXT (0x4009) HW_MODE_CAPABILITIES + MAC_PHY_CAPABILITIES. */
+    std::vector<uint8_t> ext;
+    auto push32 = [&](std::vector<uint8_t> &v, uint32_t x) {
+      for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (8 * i)) & 0xFFu));
+    };
+    push32(ext, (0x12u << 16) | 32u); /* 1st ARRAY_STRUCT: 2 * 16 B HW_MODE_CAPABILITIES */
+    push32(ext, (0x211u << 16) | 12u); push32(ext, 1u); push32(ext, 3u); push32(ext, 1u);
+    push32(ext, (0x211u << 16) | 12u); push32(ext, 0xAu); push32(ext, 3u); push32(ext, 0x10000005u);
+    push32(ext, (0x12u << 16) | 240u); /* 2nd ARRAY_STRUCT: 1 * 240 B MAC_PHY_CAPABILITIES */
+    push32(ext, (0x210u << 16) | 236u);
+    std::vector<uint8_t> mp(236u, 0u);
+    p32(mp.data() + 0u, 0xAu);   /* hw_mode_id */
+    p32(mp.data() + 8u, 1u);     /* phy_id */
+    p32(mp.data() + 16u, 2u);    /* 5 GHz */
+    p32(mp.data() + 224u, 5490u); /* low_5g */
+    p32(mp.data() + 228u, 5835u); /* high_5g */
+    ext.insert(ext.end(), mp.begin(), mp.end());
+    std::vector<qca::HwModeCap> parsed_modes;
+    std::vector<qca::MacPhyFreqCap> parsed_phys;
+    qca::parse_service_ready_ext_hw_modes(ext, parsed_modes, parsed_phys);
+    assert(parsed_modes.size() == 2u && parsed_modes[1].id == 0xAu && parsed_modes[1].cfg_type == 5u);
+    assert(parsed_phys.size() == 1u && parsed_phys[0].hw_mode_id == 0xAu &&
+           parsed_phys[0].low_5g == 5490u && parsed_phys[0].high_5g == 5835u);
+    assert(qca::pick_dual_mac_hw_mode(parsed_modes, &cfg) == 0xAu && cfg == 5u);
+
+    /* Parse WMI_SERVICE_READY_EXT2 (0x4022) 8th ARRAY_STRUCT sbs_lower_band_end_freq. */
+    std::vector<uint8_t> ext2;
+    for (int i = 0; i < 7; ++i) push32(ext2, (0x12u << 16) | 0u);
+    push32(ext2, (0x12u << 16) | 8u);
+    push32(ext2, 0xAu);
+    push32(ext2, 5350u);
+    uint32_t sbs_mode = 0u;
+    assert(qca::parse_service_ready_ext2_sbs_freq(ext2, &sbs_mode) == 5350u && sbs_mode == 0xAu);
+
+    /* Real WCN7850 hw_modes + mac_phys: 0x0(SINGLE 2G+5G), 0x5(DBS 2G+5G), 0x8(HBS 5G+5G). */
+    const std::vector<qca::HwModeCap> m_wcn = {
+        {0u, 1u, 0u}, {5u, 3u, 5u}, {8u, 3u, 8u}};
+    const std::vector<qca::MacPhyFreqCap> p_wcn = {
+        {0u, 0u, 3u, 88u, 0u, 0u, 0u, 0u},
+        {5u, 0u, 1u, 88u, 0u, 0u, 0u, 0u},
+        {5u, 1u, 2u, 88u, 0u, 0u, 0u, 0u},
+        {8u, 0u, 2u, 88u, 0u, 0u, 0u, 0u},
+        {8u, 1u, 2u, 88u, 0u, 0u, 0u, 0u},
+    };
+    assert(qca::pick_dual_mac_hw_mode(m_wcn, &cfg, p_wcn, false) == 5u && cfg == 5u);
+    assert(qca::pick_dual_mac_hw_mode(m_wcn, &cfg, p_wcn, true) == 8u && cfg == 8u);
+    assert(!qca::hw_mode_splits_5g_freqs(p_wcn, 8u, 0u, 5180u, 5745u));
+    assert(qca::hw_mode_splits_5g_freqs(p_wcn, 8u, 5350u, 5180u, 5745u));
+    assert(!qca::hw_mode_splits_5g_freqs(p_wcn, 8u, 5900u, 5180u, 5745u));
+    const std::vector<qca::MacPhyFreqCap> p_split = {
+        {8u, 0u, 2u, 236u, 0u, 0u, 5150u, 5350u},
+        {8u, 1u, 2u, 236u, 0u, 0u, 5490u, 5895u},
+    };
+    assert(qca::hw_mode_splits_5g_freqs(p_split, 8u, 0u, 5180u, 5745u));
+    assert(!qca::hw_mode_splits_5g_freqs(p_split, 8u, 0u, 5180u, 5240u));
+
+    /* Format WMI_PDEV_HW_MODE_TRANSITION_EVENT (0x4011) with vdev->mac entries. */
+    std::vector<uint8_t> tr;
+    push32(tr, (0x207u << 16) | 12u); push32(tr, 0u); push32(tr, 0xAu); push32(tr, 2u);
+    push32(tr, (0x12u << 16) | 32u);
+    push32(tr, (0x208u << 16) | 12u); push32(tr, 1u); push32(tr, 0u); push32(tr, 0u);
+    push32(tr, (0x208u << 16) | 12u); push32(tr, 1u); push32(tr, 1u); push32(tr, 1u);
+    const std::string tstr = qca::format_hw_mode_transition_event(tr);
+    assert(tstr.find("old=0x0 new=0xA entries=2") != std::string::npos);
+    assert(tstr.find("p1/v0->m0,p1/v1->m1") != std::string::npos);
+  }
+
+  /* 8. 802.11ax Wi-Fi 6 (HE20/40/80) PEER_ASSOC wire layout + QcaStation HE negotiation. */
+  {
+    const std::array<uint8_t, 6> ap = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};
+    qca::StaPeerAssocSpec spec{};
+    spec.is_5ghz = true;
+    spec.new_assoc = true;
+    spec.assoc_id = 7u;
+    spec.width_mhz = 80u;
+    spec.ht = true;
+    spec.vht = true;
+    spec.mimo_2ss = true;
+    spec.he = true;
+    spec.he_mac = {0x01u, 0x08u, 0x20u, 0x10u /* ampdu_exp=2 */, 0x40u, 0x00u};
+    spec.he_phy = {0x04u, 0x20u /* LDPC */, 0x02u, 0u, 0u, 0u, 0x80u /* PPE */, 0x04u, 0u, 0x80u, 0u};
+    spec.he_rx_mcs80 = 0xFFAAu; /* 4SS MCS0-11 AP -> clamped to 2SS 0xFFFA */
+    spec.he_op_params = 0x2A003FF4u; /* BSS color 0x2A in top byte */
+    /* PPE: numss_m1=1 (2SS), ru_mask=0x3 (RU0+RU1), 1st 6-bit=0x15 (bits 7..12). */
+    spec.he_ppe = {0x99u, 0x0Au, 0x00u};
+    spec.he_ppe_len = 3u;
+
+    uint8_t buf[416] = {};
+    const uint32_t len = qca::build_wmi_peer_assoc_sta(buf, sizeof(buf), 1u, ap, spec);
+    /* 248 fixed + 12 legacy + 20 ht + 24 vht + 16 he_array (4 hdr + 12 item) + 12 (3 empty arrays) = 332 B. */
+    assert(len == 332u);
+    assert((g32(buf + 24u) & 0x00000400u) != 0u); /* WMI_PEER_HE */
+    assert((g32(buf + 24u) & 0x04000000u) != 0u); /* WMI_PEER_80MHZ */
+    assert((g32(buf + 24u) & 0x00010000u) != 0u); /* WMI_PEER_LDPC */
+    assert(g32(buf + 40u) == ((1u << 22) - 1u));   /* VHT base 20 + HE ampdu_exp 2 */
+    assert(g32(buf + 52u) == 2u);                  /* 2SS */
+    assert(g32(buf + 60u) == 18u);                 /* MODE_11AX_HE80 */
+    assert(g32(buf + 84u) == 1u && g32(buf + 88u) == 3u); /* peer_ppet numss_m1, ru_mask */
+    assert((g32(buf + 92u) & 0x3Fu) == 0x15u);
+    assert(g32(buf + 124u) == 0x10200801u);        /* peer_he_cap_info */
+    assert(g32(buf + 128u) == 0x00003FF4u);        /* peer_he_ops (top BSS color byte masked) */
+    assert(g32(buf + 132u) == 0x00022004u);        /* peer_he_cap_phy[0] */
+    assert(g32(buf + 144u) == 1u);                 /* peer_he_mcs = 1 */
+    assert(g32(buf + 148u) == 0x00000040u);        /* peer_he_cap_info_ext */
+    /* 1st ARRAY_STRUCT starts at 248 + 12 + 20 + 24 = 304. */
+    assert(g32(buf + 304u) == ((0x12u << 16) | 12u));
+    assert(g32(buf + 308u) == ((0x285u << 16) | 8u)); /* WMI_TAG_HE_RATE_SET = 0x285 */
+    assert(g32(buf + 312u) == 0xFFFAu && g32(buf + 316u) == 0xFFFAu);
+
+    /* 2.4 GHz HE40 1SS without LDPC clamps MCS0-11 (2) to MCS0-9 (1) -> 0xFFFD. */
+    qca::StaPeerAssocSpec spec2g{};
+    spec2g.is_5ghz = false;
+    spec2g.width_mhz = 40u;
+    spec2g.ht = true;
+    spec2g.mimo_2ss = false;
+    spec2g.he = true;
+    spec2g.he_rx_mcs80 = 0xFFFAu;
+    const uint32_t len2g = qca::build_wmi_peer_assoc_sta(buf, sizeof(buf), 1u, ap, spec2g);
+    assert(len2g == 248u + 16u + 12u + 24u + 16u + 12u);
+    assert(g32(buf + 60u) == 22u); /* MODE_11AX_HE40_2G */
+    assert(g32(buf + 304u) == ((0x285u << 16) | 8u));
+    assert(g32(buf + 308u) == 0xFFFDu);
+  }
+
+  pass("Concurrent Wi-Fi STA, HBS/SBS discovery, HE80 Wi-Fi 6 & WMI scan");
 }
 
 } // namespace

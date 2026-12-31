@@ -101,6 +101,7 @@ public:
   bool sta_remove_rx_ba(unsigned tid) override;
   void sta_leave() override;
   const StaParams &sta_params() const override { return _params; }
+  bool sta_he_capable() const override { return true; }
 
 private:
   struct PendingGtk {

@@ -109,6 +109,9 @@ struct PostReadyContext {
   std::function<std::string()> diag_suffix;
   std::function<uint32_t()> wmi_credits;
   std::function<void(std::span<const uint8_t> body)> on_htt_t2h;
+  std::vector<HwModeCap> hw_modes;
+  std::vector<MacPhyFreqCap> mac_phys;
+  uint32_t sbs_lower_band_end_freq = 0;
 };
 
 struct LmacRing {
@@ -188,7 +191,8 @@ uint32_t build_wmi_vdev_create(uint8_t *out, size_t cap, uint32_t vdev_id, MonVd
 uint32_t build_wmi_vdev_start(uint8_t *out, size_t cap, uint32_t vdev_id, uint16_t freq_mhz,
                               uint32_t phy_mode, bool is_ap, uint32_t tx_streams,
                               uint32_t rx_streams, uint16_t center_freq1_mhz = 0,
-                              bool is_ibss = false);
+                              bool is_ibss = false, uint32_t he_ops = 0u);
+std::string format_hw_mode_transition_event(std::span<const uint8_t> body);
 uint32_t build_wmi_vdev_up(uint8_t out[40], uint32_t vdev_id, uint32_t aid,
                            const std::array<uint8_t, 6> &bssid);
 uint32_t build_wmi_vdev_set_param(uint8_t out[16], uint32_t vdev_id, uint32_t param_id,
@@ -254,6 +258,8 @@ public:
                           std::string &error, const LogFn &log = {});
   bool change_channel(PostReadyContext &ctx, uint16_t channel, std::string &error,
                       const LogFn &log = {});
+  bool set_hw_mode(PostReadyContext &ctx, uint32_t hw_mode_id, const LogFn &log = {});
+  uint32_t active_hw_mode() const { return _active_hw_mode; }
   bool set_mgmt_rate(PostReadyContext &ctx, uint32_t mbps, const LogFn &log = {});
   bool send_mgmt_tx(PostReadyContext &ctx, std::span<const uint8_t> frame, uint32_t freq_mhz,
                     int32_t &status_out, std::string &error, const LogFn &log = {},
@@ -347,6 +353,9 @@ private:
   std::function<void(uint32_t desc_id, int32_t status, uint32_t rssi)> _tx_done_cb;
   std::function<void(uint32_t id, std::span<const uint8_t> body)> _wmi_event_cb;
   bool _hw_mode_resp = false;
+  uint32_t _hw_mode_status = 0xFFFFFFFFu;
+  uint32_t _hw_mode_configured = 0xFFFFFFFFu;
+  uint32_t _active_hw_mode = 0xFFFFFFFFu;
   bool _vdev_start_resp = false;
   uint32_t _vdev_start_status = 0xFFFFFFFFu;
   bool _bss_assoc_conf = false;

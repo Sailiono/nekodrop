@@ -149,6 +149,13 @@ struct StaPeerAssocSpec {
   uint16_t ht_cap = 0;
   uint32_t vht_cap = 0;
   uint16_t vht_rx_mcs = 0xFFFAu;
+  bool he = false;
+  std::array<uint8_t, 6> he_mac{};
+  std::array<uint8_t, 11> he_phy{};
+  uint16_t he_rx_mcs80 = 0xFFFFu;
+  uint32_t he_op_params = 0u;
+  std::array<uint8_t, 25> he_ppe{};
+  uint8_t he_ppe_len = 0u;
 };
 
 uint32_t build_wmi_peer_assoc_ht20(uint8_t *out, size_t cap, uint32_t vdev_id,

@@ -528,10 +528,10 @@ pub fn supported_options(profile: &AdapterProfile) -> RadioOptions {
         ChipKind::Rtl8821 | ChipKind::Iwm | ChipKind::Aic8800Dc => RadioOptions::NONE,
         ChipKind::Rtl8821Usb | ChipKind::Rtl8851Usb => RadioOptions::HIGH_THROUGHPUT,
         // WCN7850 runs 2SS VHT80 A-MPDU natively without AWDL HE80 (-H); concurrent Wi-Fi
-        // stations also support DataPlaneAccel (FIFO TAP writer thread).
+        // stations also support DataPlaneAccel (FIFO TAP writer thread) and StationWifi6 (HE80).
         ChipKind::QcaWcn7850 => {
             if caps.supports_concurrent_wifi {
-                RadioOptions::DATA_PLANE_ACCEL
+                RadioOptions::DATA_PLANE_ACCEL | RadioOptions::STATION_WIFI6
             } else {
                 RadioOptions::NONE
             }
@@ -1869,7 +1869,10 @@ mod tests {
         let qca = match_active(qca_id).expect("verified WCN7850 board must be active");
         assert!(qca.capabilities.supports_concurrent_wifi);
         assert!(qca.capabilities.station_on_24ghz);
-        assert_eq!(supported_options(&qca), RadioOptions::DATA_PLANE_ACCEL);
+        assert_eq!(
+            supported_options(&qca),
+            RadioOptions::DATA_PLANE_ACCEL | RadioOptions::STATION_WIFI6
+        );
 
         let mut start = RadioStart::new(qca.clone(), 6);
         start.country = "US".into();

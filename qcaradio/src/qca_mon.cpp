@@ -362,7 +362,8 @@ uint32_t build_wmi_vdev_create(uint8_t *out, size_t cap, uint32_t vdev_id, MonVd
 
 uint32_t build_wmi_vdev_start(uint8_t *out, size_t cap, uint32_t vdev_id, uint16_t freq_mhz,
                               uint32_t phy_mode, bool is_ap, uint32_t tx_streams,
-                              uint32_t rx_streams, uint16_t center_freq1_mhz, bool /*is_ibss*/) {
+                              uint32_t rx_streams, uint16_t center_freq1_mhz, bool /*is_ibss*/,
+                              uint32_t he_ops) {
   if (cap < 152u) return 0u;
   uint8_t *p = out;
   std::memset(out, 0, 152u);
@@ -389,7 +390,7 @@ uint32_t build_wmi_vdev_start(uint8_t *out, size_t cap, uint32_t vdev_id, uint16
   put32(p, 0u); /* disable_hw_ack */
   put32(p, tx_streams ? tx_streams : 2u);
   put32(p, rx_streams ? rx_streams : 2u);
-  put32(p, 0u); /* he_ops */
+  put32(p, he_ops); /* he_ops */
   put32(p, 0u); /* cac_duration_ms */
   put32(p, 0u); /* regdomain */
   put32(p, 0u); /* min_data_rate */
@@ -855,6 +856,59 @@ bool decode_rx_desc_frame_ex(std::span<const uint8_t> buf, bool strip_raw_fcs,
   return true;
 }
 
+std::string format_hw_mode_transition_event(std::span<const uint8_t> body) {
+  uint32_t old_mode = 0u, new_mode = 0u, num_entries = 0u;
+  std::string vmap;
+  std::string tlvs;
+  size_t off = 0u;
+  while (off + 4u <= body.size()) {
+    const uint32_t hdr = get32(body.data() + off);
+    const uint32_t tag = hdr >> 16;
+    const uint32_t len = hdr & 0xFFFFu;
+    if ((len & 3u) != 0u || off + 4u + len > body.size()) break;
+    const uint8_t *v = body.data() + off + 4u;
+    char tb[48];
+    std::snprintf(tb, sizeof(tb), "%s0x%X:%u", tlvs.empty() ? "" : ",", tag, len);
+    tlvs += tb;
+    if ((tag == 0x207u || tag == 0x19Au) && len >= 12u) {
+      old_mode = get32(v + 0u);
+      new_mode = get32(v + 4u);
+      num_entries = get32(v + 8u);
+    } else if (tag == kWmiTagArrayStruct) {
+      size_t sub = 0u;
+      while (sub + 4u <= len) {
+        const uint32_t sh = get32(v + sub);
+        const uint32_t stag = sh >> 16;
+        const uint32_t slen = sh & 0xFFFFu;
+        if ((slen & 3u) != 0u || sub + 4u + slen > len) break;
+        const uint8_t *sv = v + sub + 4u;
+        if ((stag == 0x208u || stag == 0x19Cu) && slen >= 12u) {
+          /* wmi_pdev_set_hw_mode_response_vdev_mac_entry: pdev_id, vdev_id, mac_id. */
+          char mb[48];
+          std::snprintf(mb, sizeof(mb), "%sp%u/v%u->m%u", vmap.empty() ? "" : ",",
+                        get32(sv + 0u), get32(sv + 4u), get32(sv + 8u));
+          vmap += mb;
+        } else if ((stag == 0x208u || stag == 0x19Cu) && slen >= 8u) {
+          char mb[48];
+          std::snprintf(mb, sizeof(mb), "%sv%u->m%u", vmap.empty() ? "" : ",",
+                        get32(sv + 0u), get32(sv + 4u));
+          vmap += mb;
+        }
+        sub += 4u + slen;
+      }
+    }
+    off += 4u + len;
+  }
+  char head[192];
+  std::snprintf(head, sizeof(head),
+                "  mon-wmi-ev id=0x4011 (HW_MODE_TRANSITION) len=%zu old=0x%X new=0x%X entries=%u",
+                body.size(), old_mode, new_mode, num_entries);
+  std::string out(head);
+  if (!vmap.empty()) out += " map=[" + vmap + "]";
+  if (!tlvs.empty()) out += " tlvs=[" + tlvs + "]";
+  return out;
+}
+
 bool decode_rx_desc_frame(std::span<const uint8_t> buf, bool strip_raw_fcs,
                           std::vector<uint8_t> &rebuilt, uint8_t &decap_out) {
   RxDescMeta meta{};
@@ -1122,16 +1176,14 @@ void QcaMonSession::handle_wmi_event(uint32_t id, std::span<const uint8_t> body,
                     body[4], body[5], body[6], body[7], body[8], body[9],
                     get32(body.data() + 12u), get32(body.data() + 16u), get32(body.data() + 20u));
     } else if (id == 0x4011u && body.size() >= 16u) {
-      std::snprintf(eb, sizeof(eb),
-                    "  mon-wmi-ev id=0x4011 (HW_MODE_TRANSITION) len=%zu old=0x%X new=0x%X entries=%u",
-                    body.size(), get32(body.data() + 4u), get32(body.data() + 8u),
-                    get32(body.data() + 12u));
+      log(format_hw_mode_transition_event(body));
+      eb[0] = '\0';
     } else {
       std::snprintf(eb, sizeof(eb), "  mon-wmi-ev id=0x%X len=%zu w0=0x%X w1=0x%X",
                     id, body.size(), body.size() >= 8u ? get32(body.data() + 4u) : 0u,
                     body.size() >= 12u ? get32(body.data() + 8u) : 0u);
     }
-    log(eb);
+    if (eb[0] != '\0') log(eb);
   }
   if (_vdev_up) {
     /* Log WMI_ROAM_EVENT(BMISS) above for visibility, but do not tear down the VDEV on it:
@@ -1180,12 +1232,19 @@ void QcaMonSession::handle_wmi_event(uint32_t id, std::span<const uint8_t> body,
     const uint32_t len = t & 0xFFFFu;
     if (off + 4u + len > body.size()) break;
     const uint8_t *v = body.data() + off + 4u;
-    if (id == kWmiEvHwModeResp && len >= 8u) {
+    if (id == kWmiEvHwModeResp && len >= 12u) {
+      /* wmi_pdev_set_hw_mode_response_event_fixed_param: pdev_id, status, cfgd_hw_mode_index. */
+      const uint32_t pdev_id = get32(v + 0u);
+      const uint32_t status = get32(v + 4u);
+      const uint32_t mode = get32(v + 8u);
+      _hw_mode_status = status;
+      _hw_mode_configured = mode;
+      if (status == 0u) _active_hw_mode = mode;
       _hw_mode_resp = true;
       if (log) {
-        char b[96];
-        std::snprintf(b, sizeof(b), "radio: mon: SET_HW_MODE_RESP status=%u mode=%u",
-                      get32(v), get32(v + 4));
+        char b[128];
+        std::snprintf(b, sizeof(b), "radio: mon: SET_HW_MODE_RESP pdev=%u status=%u mode=0x%X",
+                      pdev_id, status, mode);
         log(b);
       }
       return;
@@ -1734,6 +1793,28 @@ uint32_t QcaMonSession::poll(PostReadyContext &ctx, const RxFrameFn &on_frame, c
   return work;
 }
 
+bool QcaMonSession::set_hw_mode(PostReadyContext &ctx, uint32_t hw_mode_id, const LogFn &log) {
+  uint8_t b[16] = {};
+  uint8_t *p = b;
+  put32(p, (kWmiTagHwModeCmd << 16) | 12u);
+  put32(p, 0u);         /* WMI_PDEV_ID_SOC */
+  put32(p, hw_mode_id);
+  put32(p, 0u);
+  _hw_mode_resp = false;
+  _hw_mode_status = 0xFFFFFFFFu;
+  _hw_mode_configured = 0xFFFFFFFFu;
+  if (log) {
+    char mb[112];
+    std::snprintf(mb, sizeof(mb), "radio: mon: requesting PDEV_SET_HW_MODE id=0x%X", hw_mode_id);
+    log(mb);
+  }
+  if (!ctx.send_wmi(kWmiCmdPdevSetHwMode, b, static_cast<size_t>(p - b), "PDEV_SET_HW_MODE")) {
+    return false;
+  }
+  poll_until(ctx, _hw_mode_resp, 2000u, {}, log);
+  return _hw_mode_resp && _hw_mode_status == 0u;
+}
+
 bool QcaMonSession::setup_vdev(PostReadyContext &ctx, uint16_t channel, MonVdevType vdev_type,
                                const std::array<uint8_t, 6> &vdev_mac,
                                const std::array<uint8_t, 6> &bssid, bool send_hw_mode_dbs,
@@ -1757,19 +1838,20 @@ bool QcaMonSession::setup_vdev(PostReadyContext &ctx, uint16_t channel, MonVdevT
   _logged_wmi_evs = 0u;
 
   if (send_hw_mode_dbs) {
-    uint8_t b[16] = {};
-    uint8_t *p = b;
-    put32(p, (kWmiTagHwModeCmd << 16) | 12u);
-    put32(p, 0u); /* WMI_PDEV_ID_SOC */
-    put32(p, 1u); /* WMI_HOST_HW_MODE_DBS */
-    put32(p, 0u);
-    _hw_mode_resp = false;
-    if (!ctx.send_wmi(kWmiCmdPdevSetHwMode, b, static_cast<size_t>(p - b),
-                      "PDEV_SET_HW_MODE(DBS)")) {
-      error = "PDEV_SET_HW_MODE(DBS) send failed" + ctx.diag_suffix();
+    uint32_t picked_cfg = 1u;
+    const uint32_t hw_mode_id =
+        pick_dual_mac_hw_mode(ctx.hw_modes, &picked_cfg, ctx.mac_phys, false);
+    if (log) {
+      char mb[112];
+      std::snprintf(mb, sizeof(mb),
+                    "radio: mon: initial dual-MAC mode id=0x%X cfg=%u (sbs_cutoff=%uMHz)",
+                    hw_mode_id, picked_cfg, ctx.sbs_lower_band_end_freq);
+      log(mb);
+    }
+    if (!set_hw_mode(ctx, hw_mode_id, log) && !_hw_mode_resp) {
+      error = "PDEV_SET_HW_MODE send failed" + ctx.diag_suffix();
       return false;
     }
-    poll_until(ctx, _hw_mode_resp, 2000u, {}, log);
   }
 
   if (!send_scan_chan_list(ctx, log)) {

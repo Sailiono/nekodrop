@@ -48,6 +48,7 @@ constexpr uint32_t kVdevParamIsAwakeOnTxrxEnabled = 0x44u;
 constexpr uint32_t kVdevParamRxDecapType = 0x5Bu;
 constexpr uint32_t kVdevParamAmpduPerAc = 0x63u;
 constexpr uint32_t kVdevParamBaMode = 0x7Eu;
+constexpr uint32_t kVdevParamHeOps031 = 0x8003u;
 
 constexpr uint32_t kPeerParamAuthorize = 0x03u;
 constexpr uint32_t kPeerParamDefaultRouting = 0x13u;
@@ -71,6 +72,11 @@ constexpr uint32_t kMode11ngHt40 = 7u;
 constexpr uint32_t kMode11acVht20 = 8u;
 constexpr uint32_t kMode11acVht40 = 9u;
 constexpr uint32_t kMode11acVht80 = 10u;
+constexpr uint32_t kMode11axHe20 = 16u;
+constexpr uint32_t kMode11axHe40 = 17u;
+constexpr uint32_t kMode11axHe80 = 18u;
+constexpr uint32_t kMode11axHe20_2g = 21u;
+constexpr uint32_t kMode11axHe40_2g = 22u;
 
 constexpr uint32_t kReoQdescSize = 128u;
 constexpr uint32_t kReoExtDescSize = 128u;
@@ -315,7 +321,28 @@ void QcaStation::choose_phy_mode(uint16_t freq_mhz, uint32_t &phy_mode_out,
                                  uint16_t &cf1_out) const {
   cf1_out = 0u;
   const bool is_5g = (freq_mhz >= 3000u);
+  const bool use_he = _params.ht && _params.he && _params.ap_he.usable();
   if (is_5g) {
+    if (use_he) {
+      if (_params.width >= 80u) {
+        const uint16_t c80 = vht80_center_freq_mhz(freq_mhz);
+        if (c80 != 0u) {
+          phy_mode_out = kMode11axHe80;
+          cf1_out = c80;
+          return;
+        }
+      }
+      if (_params.width >= 40u) {
+        const uint16_t c40 = ht40_center_freq_mhz(freq_mhz);
+        if (c40 != 0u) {
+          phy_mode_out = kMode11axHe40;
+          cf1_out = c40;
+          return;
+        }
+      }
+      phy_mode_out = kMode11axHe20;
+      return;
+    }
     if (_params.ht && _params.vht) {
       if (_params.width >= 80u) {
         const uint16_t c80 = vht80_center_freq_mhz(freq_mhz);
@@ -349,6 +376,18 @@ void QcaStation::choose_phy_mode(uint16_t freq_mhz, uint32_t &phy_mode_out,
       return;
     }
     phy_mode_out = kMode11a;
+    return;
+  }
+  if (use_he) {
+    if (_params.width >= 40u) {
+      const uint16_t c40 = ht40_center_freq_mhz(freq_mhz);
+      if (c40 != 0u) {
+        phy_mode_out = kMode11axHe40_2g;
+        cf1_out = c40;
+        return;
+      }
+    }
+    phy_mode_out = kMode11axHe20_2g;
     return;
   }
   if (_params.ht) {
@@ -480,6 +519,35 @@ bool QcaStation::sta_join(const StaParams &p) {
     }
   };
 
+  /* Switch to a dual-5G HBS/SBS mode (e.g. mode 0x8) ONLY when firmware explicitly
+   * reports that it splits the AWDL and STA frequencies onto separate >=5 GHz PHYs
+   * (e.g. via sbs_lower_band_end_freq or disjoint per-PHY 5 GHz ranges). Otherwise stay
+   * on 2G+5G DBS (e.g. mode 0x5) so the 2.4 GHz PHY remains available for scans. */
+  if (!_ctx.hw_modes.empty()) {
+    uint32_t hbs_cfg = 0u;
+    const uint32_t hbs_mode =
+        pick_dual_mac_hw_mode(_ctx.hw_modes, &hbs_cfg, _ctx.mac_phys, true);
+    const bool want_dual_5g = hw_mode_splits_5g_freqs(
+        _ctx.mac_phys, hbs_mode, _ctx.sbs_lower_band_end_freq, _mon.current_freq(), freq);
+    uint32_t want_cfg = hbs_cfg;
+    const uint32_t want_mode =
+        want_dual_5g ? hbs_mode
+                     : pick_dual_mac_hw_mode(_ctx.hw_modes, &want_cfg, _ctx.mac_phys, false);
+    if (want_mode != _mon.active_hw_mode()) {
+      pace_wmi_credits();
+      char hb[128];
+      std::snprintf(hb, sizeof(hb),
+                    "radio: sta: switching HW mode 0x%X -> 0x%X (cfg=%u dual_5g=%d) for %u+%u MHz",
+                    _mon.active_hw_mode(), want_mode, want_cfg, want_dual_5g ? 1 : 0,
+                    _mon.current_freq(), freq);
+      log_msg(hb);
+      if (!_mon.set_hw_mode(_ctx, want_mode, _log)) {
+        log_msg("radio: sta: PDEV_SET_HW_MODE(0x" + std::to_string(want_mode) +
+                ") declined/timed out; continuing in current HW mode");
+      }
+    }
+  }
+
   /* Start STA VDEV on the AP's channel (20 MHz initially; upgraded to 40/80 in sta_associated). */
   pace_wmi_credits();
   if (_ctx.is_fw_crashed()) {
@@ -547,8 +615,19 @@ bool QcaStation::send_peer_assoc(bool new_assoc) {
   spec.ht_cap = _params.ap_ht_cap;
   spec.vht_cap = _params.ap_vht_cap;
   spec.vht_rx_mcs = _params.ap_vht_mcs;
+  spec.he = _params.he && _params.ap_he.usable();
+  if (spec.he) {
+    std::memcpy(spec.he_mac.data(), _params.ap_he.mac, 6u);
+    std::memcpy(spec.he_phy.data(), _params.ap_he.phy, 11u);
+    spec.he_rx_mcs80 = _params.ap_he.rx_mcs80;
+    spec.he_op_params = _params.ap_he.op_params;
+    spec.he_ppe_len = std::min<uint8_t>(_params.ap_he.ppe_len, 25u);
+    if (spec.he_ppe_len > 0u) {
+      std::memcpy(spec.he_ppe.data(), _params.ap_he.ppe, spec.he_ppe_len);
+    }
+  }
 
-  uint8_t abuf[352] = {};
+  uint8_t abuf[416] = {};
   const uint32_t alen = build_wmi_peer_assoc_sta(abuf, sizeof(abuf), kStaVdevId, _bssid, spec);
   if (alen == 0u) return false;
   _peer_assoc_conf = false;
@@ -565,7 +644,9 @@ bool QcaStation::sta_associated(uint16_t aid, uint8_t dtim_period) {
   _aid = static_cast<uint16_t>(aid & 0x3FFFu);
   if (_aid == 0u) _aid = 1u;
 
-  /* Upgrade STA VDEV channel bandwidth (40/80 MHz, VHT) if association agreed wider. */
+  /* Upgrade STA VDEV channel bandwidth/mode (HT40 / VHT / HE) if association agreed higher. */
+  const bool use_he = _params.ht && _params.he && _params.ap_he.usable();
+  const uint32_t he_ops = use_he ? _params.ap_he.op_params : 0u;
   uint32_t want_mode = _started_phy_mode;
   uint16_t want_cf1 = _started_cf1;
   choose_phy_mode(_freq_mhz, want_mode, want_cf1);
@@ -573,7 +654,8 @@ bool QcaStation::sta_associated(uint16_t aid, uint8_t dtim_period) {
     uint8_t vbuf[160] = {};
     const uint32_t nss = (_params.ht && _params.mimo) ? 2u : 1u;
     const uint32_t slen = build_wmi_vdev_start(vbuf, sizeof(vbuf), kStaVdevId, _freq_mhz,
-                                               want_mode, false, nss, nss, want_cf1);
+                                               want_mode, false, nss, nss, want_cf1, false,
+                                               he_ops);
     _vdev_start_resp = false;
     _vdev_start_status = 0xFFFFFFFFu;
     if (slen > 0u && _ctx.send_wmi(kWmiCmdVdevRestart, vbuf, slen, "VDEV_RESTART(sta-bw)")) {
@@ -614,6 +696,9 @@ bool QcaStation::sta_associated(uint16_t aid, uint8_t dtim_period) {
     _ctx.send_wmi(kWmiCmdVdevSetWmmParams, wmm, wlen, "VDEV_SET_WMM_PARAMS(sta)");
   }
   send_vdev_param(kVdevParamBaMode, 3u /* 256 */, "VDEV_PARAM(sta BA_MODE=256)");
+  if (use_he && he_ops != 0u) {
+    send_vdev_param(kVdevParamHeOps031, he_ops, "VDEV_PARAM(sta HEOPS_0_31)");
+  }
   send_vdev_param(kVdevParamAmpduPerAc, 0xFu, "VDEV_PARAM(sta AMPDU_PER_AC)");
   {
     uint8_t cbuf[20] = {};
@@ -633,13 +718,14 @@ bool QcaStation::sta_associated(uint16_t aid, uint8_t dtim_period) {
    * (or right before the first non-EAPOL data frame on Open networks). */
 
   _associated = true;
-  char msg[176];
+  char msg[192];
   std::snprintf(msg, sizeof(msg),
                 "radio: sta: associated vdev=1 aid=%u dtim=%u freq=%u cf1=%u mode=%u width=%u "
-                "ht=%d vht=%d mimo=%d",
+                "ht=%d vht=%d he=%d mimo=%d color=%u",
                 _aid, dtim_period, _freq_mhz, _started_cf1 ? _started_cf1 : _freq_mhz,
                 _started_phy_mode, _params.width, _params.ht ? 1 : 0, _params.vht ? 1 : 0,
-                _params.mimo ? 1 : 0);
+                use_he ? 1 : 0, _params.mimo ? 1 : 0,
+                use_he ? static_cast<unsigned>(_params.ap_he.bss_color()) : 0u);
   log_msg(msg);
   return true;
 }
@@ -963,6 +1049,16 @@ void QcaStation::sta_leave() {
       poll_until(_vdev_deleted, 1000u);
     }
     _vdev_created = false;
+  }
+  /* Restore 2G+5G DBS mode after leaving a dual-5G HBS session so subsequent 2.4 GHz
+   * scans and 2.4 GHz AP joins always have an active 2.4 GHz PHY. */
+  if (!_ctx.hw_modes.empty() && !_ctx.is_fw_crashed()) {
+    const uint32_t dbs_mode =
+        pick_dual_mac_hw_mode(_ctx.hw_modes, nullptr, _ctx.mac_phys, false);
+    if (_mon.active_hw_mode() != 0xFFFFFFFFu && _mon.active_hw_mode() != dbs_mode) {
+      pace_credits();
+      _mon.set_hw_mode(_ctx, dbs_mode, _log);
+    }
   }
   _active = false;
   _associated = false;

@@ -933,7 +933,7 @@ public static class CardCatalog
                   !qca.Capabilities.SupportsAggregate && qca.Capabilities.MinBarBytes == 0x200000,
                   $"17CB:1107 capabilities {qca.Capabilities}");
             Check(EffectiveMode(NetMode.Concurrent, qca.Capabilities) == NetMode.Concurrent, "17CB:1107 Concurrent must stay Concurrent");
-            Check(SupportedOptions(qca) == RadioOptions.DataPlaneAccel, "17CB:1107 supported options");
+            Check(SupportedOptions(qca) == (RadioOptions.DataPlaneAccel | RadioOptions.StationWifi6), "17CB:1107 supported options");
             Check(IsVendorProviderMatch(qca, "Qualcomm Technologies, Inc."), "17CB:1107 Qualcomm provider not matched");
             Check(!IsVendorProviderMatch(qca, "winairdrop project"), "proxy provider matched as Qualcomm's");
             Check(SameLaunch(BuildRadioLaunch(qca, 6, "US", @"C:\run\sta.conf", true, true, true, true, highThroughput: true),

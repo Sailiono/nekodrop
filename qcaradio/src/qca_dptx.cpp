@@ -36,6 +36,7 @@ constexpr uint32_t kTagTdlsPeerUpdate = 0xC9u;
 constexpr uint32_t kTagTdlsPeerCaps = 0xCBu;
 constexpr uint32_t kTagPeerAssocConf = 0x1B2u;
 constexpr uint32_t kTagReorderSetup = 0x225u;
+constexpr uint32_t kTagHeRateSet = 0x285u; /* WMI_TAG_HE_RATE_SET (ath12k wmi.h) */
 constexpr uint32_t kTagMloPeerCreate = 0x3D5u;
 
 constexpr uint32_t kPeerParamAmpdu = 0x02u;
@@ -57,11 +58,17 @@ constexpr uint32_t kMode11ngHt40 = 7u;
 constexpr uint32_t kMode11acVht20 = 8u;
 constexpr uint32_t kMode11acVht40 = 9u;
 constexpr uint32_t kMode11acVht80 = 10u;
+constexpr uint32_t kMode11axHe20 = 16u;
+constexpr uint32_t kMode11axHe40 = 17u;
+constexpr uint32_t kMode11axHe80 = 18u;
+constexpr uint32_t kMode11axHe20_2g = 21u;
+constexpr uint32_t kMode11axHe40_2g = 22u;
 
 constexpr uint32_t kPeerFlagAuth = 0x00000001u;
 constexpr uint32_t kPeerFlagQos = 0x00000002u;
 constexpr uint32_t kPeerFlagNeedPtk4Way = 0x00000004u;
 constexpr uint32_t kPeerFlagNeedGtk2Way = 0x00000010u;
+constexpr uint32_t kPeerFlagHe = 0x00000400u;
 constexpr uint32_t kPeerFlagHt = 0x00001000u;
 constexpr uint32_t kPeerFlag40Mhz = 0x00002000u;
 constexpr uint32_t kPeerFlagLdpc = 0x00010000u;
@@ -457,11 +464,36 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
   constexpr uint32_t kFixedBytes = 248u;
   const bool use_ht = spec.ht;
   const bool use_vht = spec.ht && spec.vht && spec.is_5ghz;
-  const uint32_t nss = (use_ht && spec.mimo_2ss) ? 2u : 1u;
+  const bool use_he = spec.ht && spec.he;
+  uint32_t nss = (use_ht && spec.mimo_2ss) ? 2u : 1u;
+  uint32_t he_mcs_map = 0xFFFFu;
+  if (use_he) {
+    const bool he_ldpc = (spec.he_phy[1] & 0x20u) != 0u;
+    const uint32_t max_code = he_ldpc ? 2u : 1u; /* 2=MCS0-11, 1=MCS0-9 */
+    uint32_t map = 0xFFFFu;
+    uint32_t he_nss = 0u;
+    for (uint32_t s = 0u; s < nss; ++s) {
+      const uint32_t ap_code = (static_cast<uint32_t>(spec.he_rx_mcs80) >> (2u * s)) & 3u;
+      if (ap_code != 3u) {
+        const uint32_t code = std::min(ap_code, max_code);
+        map &= ~(3u << (2u * s));
+        map |= (code << (2u * s));
+        he_nss = s + 1u;
+      }
+    }
+    if (he_nss == 0u) {
+      /* Fallback: 1SS MCS 0-7 if caller passed default/unparsed 0xFFFF map. */
+      map = 0xFFFCu;
+      he_nss = 1u;
+    }
+    he_mcs_map = map;
+    nss = he_nss;
+  }
   const uint32_t ht_bytes = use_ht ? (nss >= 2u ? 16u : 8u) : 0u;
   const uint32_t legacy_cnt = spec.is_5ghz ? 8u : 12u;
+  const uint32_t he_rate_bytes = use_he ? 12u : 0u;
   const uint32_t total_bytes =
-      kFixedBytes + (4u + legacy_cnt) + (4u + ht_bytes) + 24u + 16u;
+      kFixedBytes + (4u + legacy_cnt) + (4u + ht_bytes) + 24u + (4u + he_rate_bytes) + 12u;
   if (cap < total_bytes) return 0u;
   std::memset(out, 0, total_bytes);
 
@@ -484,15 +516,27 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
   if (spec.pmf) pflags |= kPeerFlagPmf;
   if (use_ht) pflags |= kPeerFlagHt;
   if (use_ht && spec.width_mhz >= 40u) pflags |= kPeerFlag40Mhz;
-  if (use_ht && ((spec.ht_cap & 0x0001u) != 0u || use_vht)) pflags |= kPeerFlagLdpc;
+  if (use_ht && ((spec.ht_cap & 0x0001u) != 0u || use_vht ||
+                 (use_he && (spec.he_phy[1] & 0x20u) != 0u))) {
+    pflags |= kPeerFlagLdpc;
+  }
   if (use_vht) pflags |= kPeerFlagVht;
-  if (use_vht && spec.width_mhz >= 80u) pflags |= kPeerFlag80Mhz;
+  if (use_he) pflags |= kPeerFlagHe;
+  if ((use_vht || use_he) && spec.is_5ghz && spec.width_mhz >= 80u) pflags |= kPeerFlag80Mhz;
   put32_at(out + 24u, pflags);
   put32_at(out + 28u, 0x0411u); /* ESS | SHORT_PREAMBLE | SHORT_SLOT_TIME */
   put32_at(out + 32u, 10u);     /* peer_listen_intval */
 
   uint32_t phy_mode = spec.is_5ghz ? kMode11a : kMode11g;
-  if (use_vht) {
+  if (use_he) {
+    if (spec.is_5ghz) {
+      if (spec.width_mhz >= 80u) phy_mode = kMode11axHe80;
+      else if (spec.width_mhz >= 40u) phy_mode = kMode11axHe40;
+      else phy_mode = kMode11axHe20;
+    } else {
+      phy_mode = (spec.width_mhz >= 40u) ? kMode11axHe40_2g : kMode11axHe20_2g;
+    }
+  } else if (use_vht) {
     if (spec.width_mhz >= 80u) phy_mode = kMode11acVht80;
     else if (spec.width_mhz >= 40u) phy_mode = kMode11acVht40;
     else phy_mode = kMode11acVht20;
@@ -504,8 +548,16 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
   if (use_ht) {
     const uint32_t ht_cap = spec.ht_cap ? static_cast<uint32_t>(spec.ht_cap)
                                         : (spec.width_mhz >= 40u ? kHtCapVht80 : kHtCapSgi20);
+    uint32_t max_mpdu = use_vht ? 0xFFFFFu : 0xFFFFu;
+    if (use_he) {
+      const uint32_t ampdu_exp = (spec.he_mac[3] >> 3) & 0x03u;
+      if (ampdu_exp > 0u) {
+        const uint32_t base_exp = use_vht ? 20u : 16u;
+        max_mpdu = (1u << std::min<uint32_t>(base_exp + ampdu_exp, 23u)) - 1u;
+      }
+    }
     put32_at(out + 36u, ht_cap);
-    put32_at(out + 40u, use_vht ? 0xFFFFFu : 0xFFFFu);
+    put32_at(out + 40u, max_mpdu);
     put32_at(out + 44u, 0u);
     uint32_t rc = kRcHt | kRcSgi;
     if (nss >= 2u) rc |= kRcDs;
@@ -522,6 +574,56 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
   }
   put32_at(out + 72u, legacy_cnt);
   put32_at(out + 76u, ht_bytes);
+
+  if (use_he) {
+    /* Exact struct wmi_peer_assoc_complete_cmd HE offsets (ath12k wmi.h:4150):
+     *   +84..123: peer_ppet (numss_m1, ru_info, ppet16_ppet8_ru3_ru0[8])
+     *   +124: peer_he_cap_info (mac[0..3])
+     *   +128: peer_he_ops (op_params & 0x00FFFFFF)
+     *   +132..143: peer_he_cap_phy[0..2] (phy[0..10] zero-padded to 12 B)
+     *   +144: peer_he_mcs (1 entry for <=80 MHz)
+     *   +148: peer_he_cap_info_ext (mac[4..5] LE16 zero-extended) */
+    if ((spec.he_phy[6] & 0x80u) != 0u && spec.he_ppe_len > 0u) {
+      const uint32_t numss_m1 = spec.he_ppe[0] & 0x07u;
+      const uint32_t ru_mask = (spec.he_ppe[0] >> 3) & 0x0Fu;
+      put32_at(out + 84u, numss_m1);
+      put32_at(out + 88u, ru_mask);
+      uint32_t bit = 7u;
+      for (uint32_t ss = 0u; ss <= numss_m1 && ss < 8u; ++ss) {
+        uint32_t packed = 0u;
+        for (uint32_t ru = 0u; ru < 4u; ++ru) {
+          if ((ru_mask & (1u << ru)) == 0u) continue;
+          uint32_t val = 0u;
+          for (uint32_t b = 0u; b < 6u; ++b) {
+            uint32_t bit_v = 0u;
+            if ((bit / 8u) < spec.he_ppe_len) {
+              bit_v = (spec.he_ppe[bit / 8u] >> (bit % 8u)) & 1u;
+            }
+            val = (val >> 1) | (bit_v << 5);
+            ++bit;
+          }
+          packed |= (val << (ru * 6u));
+        }
+        put32_at(out + 92u + ss * 4u, packed);
+      }
+    }
+    const uint32_t he_mac0 = static_cast<uint32_t>(spec.he_mac[0]) |
+                             (static_cast<uint32_t>(spec.he_mac[1]) << 8) |
+                             (static_cast<uint32_t>(spec.he_mac[2]) << 16) |
+                             (static_cast<uint32_t>(spec.he_mac[3]) << 24);
+    const uint32_t he_mac1 = static_cast<uint32_t>(spec.he_mac[4]) |
+                             (static_cast<uint32_t>(spec.he_mac[5]) << 8);
+    uint8_t phy12[12] = {};
+    std::memcpy(phy12, spec.he_phy.data(), 11u);
+    put32_at(out + 124u, he_mac0);
+    put32_at(out + 128u, spec.he_op_params & 0x00FFFFFFu);
+    put32_at(out + 132u, get32(phy12 + 0u));
+    put32_at(out + 136u, get32(phy12 + 4u));
+    put32_at(out + 140u, get32(phy12 + 8u));
+    put32_at(out + 144u, 1u); /* peer_he_mcs = 1 (<=80 MHz) */
+    put32_at(out + 148u, he_mac1);
+    put32_at(out + 152u, 0u);
+  }
 
   uint8_t *p = out + kFixedBytes;
   if (spec.is_5ghz) {
@@ -554,7 +656,13 @@ uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
     p += 20u;
   }
 
-  put32(p, (kTagArrayStruct << 16) | 0u);
+  /* 1st ARRAY_STRUCT: WMI_TAG_HE_RATE_SET entries (ath12k wmi.c:2482). */
+  put32(p, (kTagArrayStruct << 16) | he_rate_bytes);
+  if (use_he) {
+    put32(p, (kTagHeRateSet << 16) | 8u);
+    put32(p, he_mcs_map);
+    put32(p, he_mcs_map);
+  }
   put32(p, (kTagArrayStruct << 16) | 0u);
   put32(p, (kTagArrayStruct << 16) | 0u);
   put32(p, (kTagArrayStruct << 16) | 0u);
