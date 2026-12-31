@@ -460,14 +460,28 @@ struct CeRuntime {
     return true;
   }
 
+  uint32_t rx_invalid_logged = 0;
+
   bool poll_rx(unsigned pipe, const uint8_t *&pkt, unsigned &len, size_t &rx_idx,
-               size_t &st_idx) {
+               size_t &st_idx, const LogFn *log = nullptr) {
     rx_idx = (pipe == 1) ? 1u : 3u;
     st_idx = (pipe == 1) ? 2u : 4u;
     const auto &rx = layout.rings[rx_idx];
     const auto &st = layout.rings[st_idx];
+    std::atomic_thread_fence(std::memory_order_acquire);
     const uint32_t producer = get32_le(arena.cpu + st.writeback);
-    return WcnCePollRx(&rx, &st, arena.cpu, producer, &len, &pkt) == WcnOk;
+    const WcnResult rc = WcnCePollRx(&rx, &st, arena.cpu, producer, &len, &pkt);
+    if (rc == WcnInvalid && log && *log && rx_invalid_logged < 8u) {
+      ++rx_invalid_logged;
+      const uint8_t *ent =
+          arena.cpu + st.descriptors + static_cast<size_t>(st.consumer) * st.words * 4u;
+      char eb[176];
+      std::snprintf(eb, sizeof(eb),
+                    "radio: ce: poll_rx INVALID pipe=%u prod=%u st_c=%u rx_c=%u rx_p=%u len=%u",
+                    pipe, producer, st.consumer, rx.consumer, rx.posted, get16_le(ent + 2u));
+      (*log)(eb);
+    }
+    return rc == WcnOk;
   }
 
   void recycle_rx(size_t rx_idx, size_t st_idx, IQcaMmio &bus) {
@@ -1422,6 +1436,7 @@ BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator 
   std::vector<std::pair<uint32_t, std::vector<uint8_t>>> pending_wmi;
   std::vector<std::vector<uint8_t>> pending_htt;
   std::function<void(std::span<const uint8_t>)> *active_htt_cb = nullptr;
+  uint32_t htc_invalid_logged = 0u;
   auto poll_ce_htc = [&](bool &saw_htt_ver, bool &saw_wmi_ready,
                          const std::function<void(uint32_t, std::span<const uint8_t>)> *on_wmi,
                          bool quiet_wmi) {
@@ -1429,9 +1444,30 @@ BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator 
       const uint8_t *pkt = nullptr;
       unsigned plen = 0;
       size_t rx_idx = 0, st_idx = 0;
-      while (ce.poll_rx(pipe, pkt, plen, rx_idx, st_idx)) {
+      while (ce.poll_rx(pipe, pkt, plen, rx_idx, st_idx, log ? &log : nullptr)) {
+        /* Copy packet and recycle the CE RX slot BEFORE invoking any WMI/HTT callback.
+         * Callbacks (e.g. WifiStation assoc/deauth -> QcaStation send_wmi/poll_until)
+         * re-enter poll_ce_htc; recycling after the callback would double-process and
+         * double-recycle the same slot, advancing consumer past producer permanently. */
+        uint8_t pkt_copy[kCeRxBufSz];
+        const unsigned copy_len = std::min<unsigned>(plen, kCeRxBufSz);
+        if (copy_len > 0u) std::memcpy(pkt_copy, pkt, copy_len);
         WcnHtcPacket hp{};
-        const WcnResult hr = WcnHtcReceive(&htc, pipe, pkt, plen, &hp);
+        const WcnResult hr = WcnHtcReceive(&htc, pipe, pkt_copy, copy_len, &hp);
+        ce.recycle_rx(rx_idx, st_idx, bus);
+        if (hr != WcnOk && log && htc_invalid_logged < 16u) {
+          ++htc_invalid_logged;
+          char hb[160];
+          std::snprintf(hb, sizeof(hb),
+                        "radio: htc: rx INVALID pipe=%u len=%u hdr=%02X %02X %02X %02X %02X %02X %02X %02X cred=%u",
+                        pipe, copy_len,
+                        copy_len > 0 ? pkt_copy[0] : 0, copy_len > 1 ? pkt_copy[1] : 0,
+                        copy_len > 2 ? pkt_copy[2] : 0, copy_len > 3 ? pkt_copy[3] : 0,
+                        copy_len > 4 ? pkt_copy[4] : 0, copy_len > 5 ? pkt_copy[5] : 0,
+                        copy_len > 6 ? pkt_copy[6] : 0, copy_len > 7 ? pkt_copy[7] : 0,
+                        htc.endpoints[htc.wmi].credits);
+          log(hb);
+        }
         if (hr == WcnOk && hp.bytes > 0) {
           if (hp.endpoint == htc.wmi) {
             if (on_wmi) {
@@ -1479,7 +1515,6 @@ BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator 
             }
           }
         }
-        ce.recycle_rx(rx_idx, st_idx, bus);
       }
     }
   };
@@ -1676,7 +1711,14 @@ BringupResult run_stage3_bringup(IQcaMmio &bus, IDmaHost &dma, IContigAllocator 
       std::string serr;
       if (!submit_ce_wmi_cmd(htc, tx, ce.arena.cpu, ce.arena.pa, cmd_id, body, len, bus, dma,
                              &serr)) {
-        emit(log, std::string("radio: wmi: ") + serr + " for " + (name ? name : "cmd"));
+        const auto &ce2_rx = ce.layout.rings[3];
+        const auto &ce2_st = ce.layout.rings[4];
+        char db[160];
+        std::snprintf(db, sizeof(db), " (cred=%u/%zu ce3=%u/%u/%u ce2=%u/%u/%u)",
+                      htc.endpoints[htc.wmi].credits, need_credits, tx.posted, tx.consumer,
+                      get32_le(ce.arena.cpu + tx.writeback), ce2_rx.posted, ce2_st.consumer,
+                      get32_le(ce.arena.cpu + ce2_st.writeback));
+        emit(log, std::string("radio: wmi: ") + serr + " for " + (name ? name : "cmd") + db);
         return false;
       }
       return true;
