@@ -127,7 +127,7 @@ public static class CardCatalog
     /* MT7927: the MT7925 radio with the MT7927's rings and bands; no station yet, so on demand. */
     static readonly AdapterCapabilities Mt7927Caps = new(false, false, false, 0x200000, StationOn24GHz: false, SupportsHotMacRotation: false);
     static readonly AdapterCapabilities Rtw89Caps = new(false, false, false, 0x100000);
-    static readonly AdapterCapabilities QcaWcn7850Caps = new(false, false, false, 0x200000);
+    static readonly AdapterCapabilities QcaWcn7850Caps = new(true, false, false, 0x200000);
     /* winawdl_radio (RTL8852 PCIe / RTL8832CU USB) does not reset outgoing BA /
      * reorder state on a second RADIO_LINK_SET_ADDRESS, so keep hot rotation off (-R). */
     static readonly AdapterCapabilities Rtl8852Caps = new(false, false, false, 0x10000, SupportsHotMacRotation: false);
@@ -918,7 +918,7 @@ public static class CardCatalog
         Check(mr89 is { Chip: ChipKind.Rtw89, RadioFamily: null }, "manual rtl8922ae profile");
         Check(ManualProfile(@"PCI\VEN_10EC&DEV_C852", "rtl8922ae") is null, "manual rtl8922ae rejects other Realtek device IDs");
 
-        // Built-in Qualcomm WCN7850 (17CB:1107): active, Qualcomm backend, on-demand 5 GHz VHT80, 2 MiB BAR0.
+        // Built-in Qualcomm WCN7850 (17CB:1107): active, Qualcomm backend, concurrent 2.4/5 GHz STA + 5 GHz VHT80 AWDL, 2 MiB BAR0.
         const string qcaId = "PCI\\VEN_17CB&DEV_1107&SUBSYS_E0F7105B&REV_01\\4&1";
         var qca = MatchActive(qcaId);
         if (qca is null) fail.Add("17CB:1107 is not active");
@@ -929,16 +929,16 @@ public static class CardCatalog
             Check(qca.HardwareId == "PCI\\VEN_17CB&DEV_1107", $"17CB:1107 hardware ID {qca.HardwareId}");
             Check(qca.VendorName == "Qualcomm" && qca.FamilyName == "WCN7850 (FastConnect 7800)" && qca.Chip == ChipKind.QcaWcn7850,
                   $"17CB:1107 vendor {qca.VendorName} family {qca.FamilyName} backend {qca.Chip}");
-            Check(!qca.Capabilities.SupportsConcurrentWifi && !qca.Capabilities.SupportsFastSend &&
+            Check(qca.Capabilities.SupportsConcurrentWifi && !qca.Capabilities.SupportsFastSend &&
                   !qca.Capabilities.SupportsAggregate && qca.Capabilities.MinBarBytes == 0x200000,
                   $"17CB:1107 capabilities {qca.Capabilities}");
-            Check(EffectiveMode(NetMode.Concurrent, qca.Capabilities) == NetMode.OnDemand, "17CB:1107 Concurrent not forced to OnDemand");
-            Check(SupportedOptions(qca) == RadioOptions.None, "17CB:1107 supported options");
+            Check(EffectiveMode(NetMode.Concurrent, qca.Capabilities) == NetMode.Concurrent, "17CB:1107 Concurrent must stay Concurrent");
+            Check(SupportedOptions(qca) == RadioOptions.DataPlaneAccel, "17CB:1107 supported options");
             Check(IsVendorProviderMatch(qca, "Qualcomm Technologies, Inc."), "17CB:1107 Qualcomm provider not matched");
             Check(!IsVendorProviderMatch(qca, "winairdrop project"), "proxy provider matched as Qualcomm's");
             Check(SameLaunch(BuildRadioLaunch(qca, 6, "US", @"C:\run\sta.conf", true, true, true, true, highThroughput: true),
-                             "nekodrop-radio-qca.exe", "149", "--width", "80", "--country", "US"),
-                  "QcaWcn7850 ch 6 US maps to 5 GHz social ch 149 @ 80 MHz");
+                             "nekodrop-radio-qca.exe", "149", "--width", "80", "--country", "US", "--sta-config", @"C:\run\sta.conf"),
+                  "QcaWcn7850 ch 6 US maps to 5 GHz social ch 149 @ 80 MHz and forwards --sta-config");
             Check(SameLaunch(BuildRadioLaunch(qca, 6, "JP", null, false, false),
                              "nekodrop-radio-qca.exe", "44", "--width", "80", "--country", "JP"),
                   "QcaWcn7850 ch 6 JP maps to 5 GHz social ch 44 @ 80 MHz");

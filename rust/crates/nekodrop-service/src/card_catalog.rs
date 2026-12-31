@@ -224,9 +224,10 @@ impl AdapterCapabilities {
         min_bar_bytes: 0x100000,
         station_on_24ghz: true,
     };
-    /// Qualcomm WCN7850 (FastConnect 7800, 17CB:1107): 2 MiB BAR0, on-demand AWDL VHT80.
+    /// Qualcomm WCN7850 (FastConnect 7800, 17CB:1107): 2 MiB BAR0, concurrent Wi-Fi
+    /// (2.4 GHz hardware DBS and 5 GHz same/cross-channel MCC) beside 5 GHz VHT80 AWDL.
     pub const QCA_WCN7850: Self = Self {
-        supports_concurrent_wifi: false,
+        supports_concurrent_wifi: true,
         supports_fast_send: false,
         supports_aggregate: false,
         min_bar_bytes: 0x200000,

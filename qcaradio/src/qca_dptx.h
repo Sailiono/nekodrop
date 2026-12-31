@@ -135,9 +135,28 @@ uint32_t build_wmi_peer_set_param(uint8_t *out, size_t cap, uint32_t vdev_id,
 uint32_t build_wmi_peer_reorder_queue_setup(uint8_t *out, size_t cap, uint32_t vdev_id,
                                             const std::array<uint8_t, 6> &mac, uint32_t tid,
                                             uint64_t qdesc_pa, uint32_t ba_win_sz);
+struct StaPeerAssocSpec {
+  bool is_5ghz = true;
+  bool new_assoc = true;
+  uint32_t assoc_id = 1;
+  uint32_t width_mhz = 20; /* 20, 40, or 80 */
+  bool ht = false;
+  bool vht = false;
+  bool mimo_2ss = false;
+  bool pmf = false;
+  bool need_ptk_4_way = false;
+  bool need_gtk_2_way = false;
+  uint16_t ht_cap = 0;
+  uint32_t vht_cap = 0;
+  uint16_t vht_rx_mcs = 0xFFFAu;
+};
+
 uint32_t build_wmi_peer_assoc_ht20(uint8_t *out, size_t cap, uint32_t vdev_id,
                                    const std::array<uint8_t, 6> &mac, bool is_5ghz,
                                    uint32_t assoc_id, bool ht20 = true, bool vht80 = false);
+uint32_t build_wmi_peer_assoc_sta(uint8_t *out, size_t cap, uint32_t vdev_id,
+                                  const std::array<uint8_t, 6> &mac,
+                                  const StaPeerAssocSpec &spec);
 uint32_t build_wmi_addba_clear_resp(uint8_t out[16], uint32_t vdev_id,
                                     const std::array<uint8_t, 6> &mac);
 uint32_t build_wmi_addba_send(uint8_t out[24], uint32_t vdev_id,
@@ -162,6 +181,8 @@ bool encode_qos_data_frame(std::span<const uint8_t> dot11, std::vector<uint8_t> 
 void build_tcl_data_cmd(uint8_t out[32], const TclDataDesc &d);
 bool parse_wbm_txcomp_entry(const uint8_t ent[32], WbmTxComp &tc);
 uint32_t compute_tx_bank_config(bool raw_encap, bool encrypt_open);
+uint32_t compute_tx_bank_config_ex(bool raw_encap, uint8_t hal_encrypt_type,
+                                   bool sta_index_lookup = false);
 std::string format_tx_rate_stats(uint32_t rate_stats);
 
 using DpTxDoneFn = std::function<void(bool acked, uint32_t tqm_reason, uint8_t try_cnt,
@@ -185,6 +206,18 @@ public:
 
   bool init(PostReadyContext &ctx, uint32_t vdev_id, uint32_t pdev_id, const DpTxConfig &cfg,
             std::string &error, const LogFn &log = {});
+  void program_tx_bank(PostReadyContext &ctx, uint32_t bank_id, uint32_t bank_cfg);
+  void set_htt_fallback_cb(std::function<void(std::span<const uint8_t>)> cb) {
+    _htt_fallback_cb = std::move(cb);
+  }
+  void set_sta_tx_done_cb(std::function<void(bool acked, uint32_t tqm_reason, uint32_t rate_stats)> cb) {
+    _sta_tx_done_cb = std::move(cb);
+  }
+  bool has_tx_room() const { return _inited && _stats.inflight < (kNumSlots - 64u); }
+  DpSubmitResult submit_vdev_frame(PostReadyContext &ctx, uint32_t vdev_id, uint8_t bank_id,
+                                   uint16_t ast_hash, std::span<const uint8_t> dot11_frame,
+                                   uint64_t now_ms, std::string &error, const LogFn &log = {},
+                                   uint32_t ast_idx = 0u);
   void on_htt_event(std::span<const uint8_t> body, const LogFn &log = {});
   void on_wmi_event(uint32_t id, std::span<const uint8_t> body, const LogFn &log = {});
 
@@ -243,6 +276,7 @@ public:
 private:
   struct Slot {
     bool busy = false;
+    uint8_t vdev_id = 0;
     uint8_t retries = 0;
     uint64_t first_ms = 0;
     uint64_t ts_ms = 0;
@@ -307,6 +341,8 @@ private:
   uint32_t _cur_ampdu_run = 0;
   bool _have_ppdu_tsf = false;
   uint32_t _logged_wmi_extra = 0;
+  std::function<void(std::span<const uint8_t>)> _htt_fallback_cb;
+  std::function<void(bool acked, uint32_t tqm_reason, uint32_t rate_stats)> _sta_tx_done_cb;
   DpTxStats _stats{};
 };
 

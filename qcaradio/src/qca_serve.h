@@ -12,11 +12,40 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace qca {
+
+struct StdinCommand {
+  enum class Kind : uint8_t {
+    Rejoin = 0,
+    Scan = 1,
+    ScanBg = 2,
+  };
+  Kind kind = Kind::Scan;
+  std::vector<uint8_t> ssid;
+};
+
+struct StdinCommandQueue {
+  std::mutex mu;
+  std::deque<StdinCommand> items;
+
+  void push(StdinCommand cmd) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (items.size() < 64u) items.push_back(std::move(cmd));
+  }
+
+  bool pop(StdinCommand &out) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (items.empty()) return false;
+    out = std::move(items.front());
+    items.pop_front();
+    return true;
+  }
+};
 
 struct PipeDaemonConfig {
   uint16_t channel = 149;
@@ -24,6 +53,8 @@ struct PipeDaemonConfig {
   std::string country;
   uint32_t run_seconds = 0; /* 0 = run until Ctrl+C / stop_flag */
   std::string pipe_name = RADIO_LINK_PIPE_NAME;
+  std::string sta_config_path;  /* Concurrent Wi-Fi station config (--sta-config) */
+  StdinCommandQueue *stdin_cmds = nullptr;
   bool quiet_tx = false;
   bool tx_params_data = false;  /* experimental 0x284 (crashes on sustained 1490B TX!) */
   bool sw_retry_data = true;    /* software retry on NO_ACK (status=3) */
@@ -167,8 +198,17 @@ ServeWaitDecision decide_serve_wait(uint32_t poll_work, uint32_t tx_reqs, uint32
                                     uint64_t next_retry_due_ms, uint64_t now_ms,
                                     uint32_t &idle_spins);
 
+/* Pure helper: classify AP security string from beacon/probe-response IEs
+ * matching NekoDropService's `event: bss` format. */
+std::string format_bss_security(std::span<const uint8_t> ies, uint16_t capability);
+
 /* Blocks until stop_flag becomes true, run_seconds expires, or firmware crashes. */
 bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
                      std::atomic<bool> &stop_flag, std::string &error, const LogFn &log = {});
+
+/* Live hardware diagnostic: bring up AWDL vdev=0 + run multi-channel WMI_START_SCAN +
+ * test dual-VDEV STA (vdev=1) coexistence on 2.4 GHz DBS, 5 GHz same-ch, and 5 GHz MCC. */
+bool run_dual_vdev_probe(PostReadyContext &ctx, uint16_t awdl_channel, std::string &error,
+                         const LogFn &log = {});
 
 } // namespace qca

@@ -9,6 +9,7 @@
 #include "qca_mem_plan.h"
 #include "qca_mon.h"
 #include "qca_dptx.h"
+#include "qca_station.h"
 #include "qca_serve.h"
 #include "qca_regs.h"
 #include "proxy.h"
@@ -2505,6 +2506,339 @@ void test_aligned_dma_large_page_free_and_trim_helpers() {
   pass("AlignedDmaPool large-page 512-PFN expansion, large-RAM sweep sizing, and trim runs");
 }
 
+void test_concurrent_sta_and_scan() {
+  auto p32 = [](uint8_t *dst, uint32_t v) { std::memcpy(dst, &v, 4u); };
+  auto g32 = [](const uint8_t *src) -> uint32_t {
+    uint32_t v = 0;
+    std::memcpy(&v, src, 4u);
+    return v;
+  };
+
+  /* 1. Frequency <-> channel + HT40 / VHT80 center frequency helpers. */
+  assert(qca::freq_mhz_to_channel(2412u) == 1u);
+  assert(qca::freq_mhz_to_channel(2437u) == 6u);
+  assert(qca::freq_mhz_to_channel(2472u) == 13u);
+  assert(qca::freq_mhz_to_channel(2484u) == 14u);
+  assert(qca::freq_mhz_to_channel(5180u) == 36u);
+  assert(qca::freq_mhz_to_channel(5745u) == 149u);
+  assert(qca::freq_mhz_to_channel(5825u) == 165u);
+  assert(qca::freq_mhz_to_channel(3000u) == 0u);
+  assert(qca::ht40_center_freq_mhz(2412u) == 2422u);
+  assert(qca::ht40_center_freq_mhz(2462u) == 2452u);
+  assert(qca::ht40_center_freq_mhz(5180u) == 5190u);
+  assert(qca::ht40_center_freq_mhz(5745u) == 5755u);
+  assert(qca::vht80_center_freq_mhz(5180u) == 5210u);
+  assert(qca::vht80_center_freq_mhz(5745u) == 5775u);
+  assert(qca::vht80_center_freq_mhz(5825u) == 0u);
+
+  /* 2. WMI_VDEV_INSTALL_KEY + WMI_VDEV_INSTALL_KEY_COMPLETE wire formats. */
+  {
+    uint8_t buf[160] = {};
+    const std::array<uint8_t, 6> ap = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33};
+    const std::array<uint8_t, 16> ptk = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const uint32_t len =
+        qca::build_wmi_vdev_install_key(buf, sizeof(buf), 1u, ap, 0u, 0u, 4u, ptk, 0x123456789ABCULL);
+    assert(len == 104u + 4u + 16u);
+    assert((g32(buf + 0u) >> 16) == 0x60u && (g32(buf + 0u) & 0xFFFFu) == 100u);
+    assert(g32(buf + 4u) == 1u);
+    assert(std::memcmp(buf + 8u, ap.data(), 6u) == 0);
+    assert(g32(buf + 16u) == 0u && g32(buf + 20u) == 0u && g32(buf + 24u) == 4u);
+    assert(g32(buf + 28u) == 0x56789ABCu && g32(buf + 32u) == 0x00001234u);
+    assert(g32(buf + 84u) == 16u);
+    assert((g32(buf + 104u) >> 16) == 0x11u && (g32(buf + 104u) & 0xFFFFu) == 16u);
+    assert(std::memcmp(buf + 108u, ptk.data(), 16u) == 0);
+
+    uint8_t ev[28] = {};
+    p32(ev + 0u, (0x2Au << 16) | 24u);
+    p32(ev + 4u, 1u);
+    std::memcpy(ev + 8u, ap.data(), 6u);
+    p32(ev + 16u, 0u);
+    p32(ev + 20u, 0u);
+    p32(ev + 24u, 0u);
+    qca::WmiInstallKeyComplete parsed{};
+    assert(qca::parse_wmi_install_key_complete(ev, parsed));
+    assert(parsed.vdev_id == 1u && parsed.peer_mac == ap && parsed.status == 0u);
+  }
+
+  /* 3. WMI_START_SCAN / WMI_STOP_SCAN / WMI_SCAN_EVENT wire formats. */
+  {
+    const uint16_t freqs[3] = {2412u, 2437u, 5745u};
+    const uint8_t ssid[4] = {'T', 'e', 's', 't'};
+    uint8_t buf[384] = {};
+    const uint32_t len =
+        qca::build_wmi_start_scan(buf, sizeof(buf), 0u, 0xA101u, 2u, freqs, ssid, 40u, 110u);
+    assert(len == 160u + (4u + 12u) + (4u + 36u) + (4u + 8u) + 4u);
+    assert((g32(buf + 0u) >> 16) == 0x4Du && (g32(buf + 0u) & 0xFFFFu) == 156u);
+    assert(g32(buf + 4u) == 0xA101u && g32(buf + 12u) == 0u);
+    assert(g32(buf + 60u) == 0x1Eu); /* BCAST_PROBE | CCK | OFDM | CHAN_STAT */
+    assert(g32(buf + 68u) == 3u && g32(buf + 72u) == 1u && g32(buf + 76u) == 1u);
+    assert((g32(buf + 160u) >> 16) == 0x10u && g32(buf + 164u) == 2412u);
+    assert((g32(buf + 176u) >> 16) == 0x13u && g32(buf + 180u) == 4u);
+    assert((g32(buf + 216u) >> 16) == 0x13u && buf[220u] == 0xFFu);
+    assert((g32(buf + 228u) >> 16) == 0x11u && (g32(buf + 228u) & 0xFFFFu) == 0u);
+
+    uint8_t stop[24] = {};
+    assert(qca::build_wmi_stop_scan(stop, 0u, 0xA101u, 2u, 1u) == 24u);
+    assert((g32(stop + 0u) >> 16) == 0x4Eu && g32(stop + 8u) == 0xA101u);
+
+    uint8_t sev[28] = {};
+    p32(sev + 0u, (0x24u << 16) | 24u);
+    p32(sev + 4u, 0x2u); /* COMPLETED */
+    p32(sev + 8u, 0u);
+    p32(sev + 12u, 5745u);
+    p32(sev + 16u, 2u);
+    p32(sev + 20u, 0xA101u);
+    p32(sev + 24u, 0u);
+    qca::WmiScanEvent parsed{};
+    assert(qca::parse_wmi_scan_event(sev, parsed));
+    assert(parsed.event_type == 0x2u && parsed.scan_id == 0xA101u && parsed.channel_freq == 5745u);
+  }
+
+  /* 4. decode_rx_desc_frame_ex + convert_qca_rx_for_sta HW-decrypt CCMP header reconstruction. */
+  {
+    std::vector<uint8_t> desc(512u, 0u);
+    /* Native-WiFi QoS Data payload (26 B hdr + 8 B LLC + 4 B body = 38 B). */
+    const uint32_t mlen = 38u;
+    p32(desc.data() + 80u, mlen);
+    p32(desc.data() + 84u, 1u << 8); /* decap=1 (NATIVE_WIFI) */
+    p32(desc.data() + 96u, (3u << 8) | (9u << 14) | (2u << 18)); /* VHT, MCS9, 80 MHz */
+    p32(desc.data() + 108u, 5745u); /* phy_meta_data = freq */
+    p32(desc.data() + 128u, 0u);    /* info13: no decrypt err */
+    p32(desc.data() + 132u, 0u);    /* info14: decrypt_code=0 (OK) */
+    p32(desc.data() + 164u, 0x44332211u); /* pn0 */
+    p32(desc.data() + 168u, 0x00006655u); /* pn1 */
+    p32(desc.data() + 180u, (6u << 2) | (0u << 15)); /* CCMP_128, tid=0 */
+    p32(desc.data() + 196u, (1u << 9) | (1u << 18)); /* ENCRYPT_INFO_VALID | ENCRYPTED */
+    p32(desc.data() + 200u, 1u); /* key_id = 1 */
+
+    uint8_t *pl = desc.data() + 400u;
+    pl[0] = 0x88u; pl[1] = 0x02u; /* QoS Data, FromDS (HW cleared Protected bit in NATIVE_WIFI) */
+    pl[26] = 0xAAu; pl[27] = 0xAAu; pl[28] = 0x03u;
+    pl[32] = 0x08u; pl[33] = 0x00u; pl[34] = 0xDEu; pl[35] = 0xADu;
+
+    std::vector<uint8_t> rebuilt;
+    qca::RxDescMeta meta{};
+    assert(qca::decode_rx_desc_frame_ex(desc, true, rebuilt, meta));
+    assert(meta.decap == 1u && meta.hw_decrypted && meta.encrypt_type == 6u);
+    assert(meta.freq_mhz == 5745u);
+    assert((meta.rate_n_flags & (1u << 26)) != 0u && (meta.rate_n_flags & 0xFu) == 9u);
+    assert(meta.crypto_hdr[0] == 0x11u && meta.crypto_hdr[1] == 0x22u &&
+           meta.crypto_hdr[2] == 0x00u && meta.crypto_hdr[3] == 0x60u /* ExtIV | key_id=1 */ &&
+           meta.crypto_hdr[4] == 0x33u && meta.crypto_hdr[5] == 0x44u &&
+           meta.crypto_hdr[6] == 0x55u && meta.crypto_hdr[7] == 0x66u);
+
+    qca::RxFrame qrf{rebuilt, meta.freq_mhz, -52, meta.decap, qca::RxFrameSource::ReoDst,
+                     meta.hw_decrypted, meta.encrypt_type, meta.peer_id, meta.rate_n_flags,
+                     meta.crypto_hdr};
+    std::vector<uint8_t> scratch;
+    ::RxFrame srf{};
+    assert(qca::convert_qca_rx_for_sta(qrf, 5745u, scratch, srf));
+    assert(srf.len == rebuilt.size() + 8u);
+    assert(srf.channel == 149u && srf.dbm == -52 && srf.mic_stripped);
+    assert((srf.status & (kStaRxDecDone | kStaRxMicOk)) == (kStaRxDecDone | kStaRxMicOk));
+    assert((srf.data[1] & 0x40u) != 0u);
+    assert(std::memcmp(srf.data + 26u, meta.crypto_hdr.data(), 8u) == 0);
+    assert(srf.data[34u] == 0xAAu && srf.data[42u] == 0xDEu);
+  }
+
+  /* 5. PMF management frame IV insertion + cipher mapping + BSS security string. */
+  {
+    std::vector<uint8_t> mgmt(28u, 0u);
+    mgmt[0] = 0xD0u; mgmt[1] = 0x40u; mgmt[24] = 8u; mgmt[25] = 1u; mgmt[26] = 0xABu; mgmt[27] = 0xCDu;
+    std::vector<uint8_t> out;
+    assert(qca::build_pmf_mgmt_tx_frame(mgmt, 0x010203040506ULL, out));
+    assert(out.size() == 36u && out[24] == 0x06u && out[25] == 0x05u && out[26] == 0x00u &&
+           out[27] == 0x20u && out[28] == 0x04u && out[29] == 0x03u && out[30] == 0x02u &&
+           out[31] == 0x01u && out[32] == 8u && out[35] == 0xCDu);
+
+    uint32_t wmi_c = 0u;
+    uint8_t hal_e = 0u;
+    assert(qca::map_rsn_cipher_wcn7850(sta_rsn::Pairwise::Ccmp128, wmi_c, hal_e) && wmi_c == 4u && hal_e == 6u);
+    assert(qca::map_rsn_cipher_wcn7850(sta_rsn::Pairwise::Gcmp128, wmi_c, hal_e) && wmi_c == 9u && hal_e == 9u);
+    assert(qca::map_rsn_cipher_wcn7850(sta_rsn::Pairwise::Gcmp256, wmi_c, hal_e) && wmi_c == 9u && hal_e == 10u);
+    assert(!qca::map_rsn_cipher_wcn7850(sta_rsn::Pairwise::Tkip, wmi_c, hal_e));
+
+    const uint8_t rsn_sae_psk[] = {
+        48, 24, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 4,
+        2, 0, 0x00, 0x0F, 0xAC, 2, 0x00, 0x0F, 0xAC, 8, 0xC0, 0x00};
+    assert(qca::format_bss_security(rsn_sae_psk, 0x0011u) == "wpa2/3-psk");
+    assert(qca::format_bss_security({}, 0x0001u) == "open");
+  }
+
+  /* 6. End-to-end mock QcaStation lifecycle (join -> assoc -> PMF -> GTK-before-PTK -> TX -> BA -> leave). */
+  {
+    MockQcaBus bus;
+    SimMappedHost dma;
+    qca::DpRuntime dp{};
+    assert(dma.alloc(1024u, 4096u, 1ULL << 32, dp.rdp_buf));
+    std::memset(dp.rdp_buf.cpu, 0, 1024u);
+    assert(dma.alloc(512u * 512u * 8u, 4096u, 1ULL << 32, dp.spt_buf));
+    auto add_ring = [&](const char *name, uint32_t id, uint32_t dw, uint32_t nent, uint32_t shadow,
+                        bool is_dst) {
+      qca::DpRing &r = dp.rings[dp.ring_count++];
+      r.name = name;
+      r.ring_id = id;
+      r.entry_dw = dw;
+      r.nent = nent;
+      r.shadow = shadow;
+      r.is_dst = is_dst;
+      assert(dma.alloc(static_cast<size_t>(dw) * nent * 4u, 4096u, 1ULL << 32, r.buf));
+      std::memset(r.buf.cpu, 0, r.buf.bytes);
+    };
+    add_ring("TCL_DATA", qca::QcaDpTxSession::kTclRingId, 8u, 16u, 12u, false);
+    add_ring("REO_CMD", qca::QcaDpTxSession::kReoCmdRingId, 12u, 8u, 15u, false);
+    add_ring("WBM2SW_TXCOMP", qca::QcaDpTxSession::kTxCompRingId, 8u, 16u, 21u, true);
+
+    WcnWmi wmi{};
+    wmi.caps.tx_chain_mask = 3u;
+    wmi.caps.rx_chain_mask = 3u;
+    struct SentWmi { uint32_t id; std::vector<uint8_t> body; };
+    std::vector<SentWmi> wmi_log;
+    struct QueuedEv { uint32_t id; std::vector<uint8_t> body; };
+    std::vector<QueuedEv> pending_evs;
+    qca::QcaMonSession mon;
+    qca::QcaDpTxSession dptx;
+
+    qca::PostReadyContext ctx{
+        bus, dma, dp, wmi, 1ULL << 32, 0u, {0x10, 0x20, 0x30, 0x40, 0x50, 0x60},
+        nullptr,
+        [](const void *, size_t) { return true; },
+        [&](const std::function<void(uint32_t, std::span<const uint8_t>)> &on_wmi) {
+          auto evs = std::move(pending_evs);
+          pending_evs.clear();
+          for (const auto &e : evs) on_wmi(e.id, e.body);
+        },
+        []() { return false; },
+        []() { return std::string(); },
+        []() { return 32u; },
+        nullptr,
+    };
+
+    std::string err;
+    assert(mon.setup_rx_datapath(ctx, false, false, err));
+    qca::DpTxConfig dcfg{};
+    dcfg.encrypt_open = true;
+    assert(dptx.init(ctx, 0u, 0u, dcfg, err));
+
+    qca::QcaStation sta(ctx, mon, dptx);
+    assert(sta.init(err));
+    mon.set_wmi_event_cb([&](uint32_t id, std::span<const uint8_t> body) {
+      dptx.on_wmi_event(id, body);
+      sta.on_wmi_event(id, body);
+    });
+    dptx.set_htt_fallback_cb([&](std::span<const uint8_t> body) { sta.on_htt_event(body); });
+    dptx.set_sta_tx_done_cb([&](bool acked, uint32_t reason, uint32_t rate) {
+      sta.on_tx_done(acked, reason, rate);
+    });
+
+    const std::array<uint8_t, 6> ap = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};
+    const std::array<uint8_t, 6> own = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
+
+    ctx.send_wmi = [&](uint32_t id, const void *body, size_t len, const char *) -> bool {
+      const auto *b = static_cast<const uint8_t *>(body);
+      wmi_log.push_back({id, std::vector<uint8_t>(b, b + len)});
+      if (id == 0x6001u && len >= 14u && g32(b + 4u) == 1u) {
+        /* Auto-reply HTT PEER_MAP2 for vdev=1. */
+        uint8_t ev[16] = {};
+        p32(ev + 0u, 0x1Eu | (1u << 8) | (42u << 16));
+        p32(ev + 4u, static_cast<uint32_t>(ap[0]) | (static_cast<uint32_t>(ap[1]) << 8) |
+                         (static_cast<uint32_t>(ap[2]) << 16) | (static_cast<uint32_t>(ap[3]) << 24));
+        p32(ev + 8u, static_cast<uint32_t>(ap[4]) | (static_cast<uint32_t>(ap[5]) << 8) | (77u << 16));
+        p32(ev + 12u, 0x0Au);
+        if (ctx.on_htt_t2h) ctx.on_htt_t2h(ev);
+      } else if (id == 0x5003u || id == 0x5004u) {
+        std::vector<uint8_t> r(24u, 0u);
+        p32(r.data() + 0u, (0x28u << 16) | 20u);
+        p32(r.data() + 4u, 1u);
+        p32(r.data() + 16u, 0u);
+        pending_evs.push_back({0x5001u, std::move(r)});
+      } else if (id == 0x6005u) {
+        std::vector<uint8_t> r(16u, 0u);
+        p32(r.data() + 0u, (0x1B2u << 16) | 12u);
+        p32(r.data() + 4u, 1u);
+        std::memcpy(r.data() + 8u, ap.data(), 6u);
+        pending_evs.push_back({0x6006u, std::move(r)});
+      } else if (id == 0x5009u) {
+        std::vector<uint8_t> r(28u, 0u);
+        p32(r.data() + 0u, (0x2Au << 16) | 24u);
+        p32(r.data() + 4u, 1u);
+        std::memcpy(r.data() + 8u, ap.data(), 6u);
+        p32(r.data() + 24u, 0u);
+        pending_evs.push_back({0x5003u, std::move(r)});
+      } else if (id == 0x5006u) {
+        std::vector<uint8_t> r(8u, 0u);
+        p32(r.data() + 0u, (0x29u << 16) | 4u);
+        p32(r.data() + 4u, 1u);
+        pending_evs.push_back({0x5002u, std::move(r)});
+      } else if (id == 0x6002u) {
+        std::vector<uint8_t> r(16u, 0u);
+        p32(r.data() + 0u, (0x1B4u << 16) | 12u);
+        p32(r.data() + 4u, 1u);
+        std::memcpy(r.data() + 8u, ap.data(), 6u);
+        pending_evs.push_back({0x6007u, std::move(r)});
+      } else if (id == 0x5002u) {
+        std::vector<uint8_t> r(8u, 0u);
+        p32(r.data() + 0u, (0x1E0u << 16) | 4u);
+        p32(r.data() + 4u, 1u);
+        pending_evs.push_back({0x5006u, std::move(r)});
+      }
+      return true;
+    };
+
+    StaParams sp{};
+    std::memcpy(sp.bssid, ap.data(), 6u);
+    std::memcpy(sp.addr, own.data(), 6u);
+    sp.channel = 149u;
+    sp.width = 20u;
+    assert(sta.sta_join(sp));
+    assert(sta.active() && sta.peer_id() == 42u);
+
+    sp.ht = true;
+    sp.vht = true;
+    sp.mimo = true;
+    sp.width = 80u;
+    sta.sta_join_update(sp);
+    assert(sta.sta_associated(5u, 1u));
+    assert(sta.associated());
+    assert(sta.sta_set_mfp(true));
+
+    /* WCN7850 quirk: GTK before PTK must be cached and installed right after PTK. */
+    const uint8_t gtk[16] = {0xA0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const uint8_t ptk[16] = {0xB0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    wmi_log.clear();
+    assert(sta.sta_set_group_key(1u, gtk, sta_rsn::Pairwise::Ccmp128, 7u));
+    assert(wmi_log.empty()); /* cached until PTK */
+    assert(sta.sta_set_rsn_key(false, 0u, ptk, sta_rsn::Pairwise::Ccmp128));
+    assert(wmi_log.size() == 3u && wmi_log[0].id == 0x5009u && wmi_log[1].id == 0x5009u &&
+           wmi_log[2].id == 0x6004u /* PEER_AUTHORIZE after PTK+GTK */);
+    assert(g32(wmi_log[0].body.data() + 20u) == 0u /* PAIRWISE first */);
+    assert(g32(wmi_log[1].body.data() + 20u) == 1u /* GROUP second */);
+    /* Verify TX Bank 1 was programmed for CCMP_128(6) NATIVE_WIFI. */
+    const uint32_t expected_b1 = qca::compute_tx_bank_config_ex(false, 6u, false);
+    assert(bus.regs[qca::QcaDpTxSession::kBankCfgAddr + 4u] == expected_b1);
+
+    /* Data TX: clear -> Bank 0, encrypted -> Bank 1. */
+    std::vector<uint8_t> dfr(40u, 0u);
+    dfr[0] = 0x08u; dfr[1] = 0x01u;
+    std::memcpy(dfr.data() + 4u, ap.data(), 6u);
+    TxRate tr{};
+    assert(sta.sta_transmit(dfr.data(), dfr.size(), tr, false) == 0);
+    dfr[1] = 0x41u;
+    assert(sta.sta_transmit(dfr.data(), dfr.size(), tr, true) == 0);
+    assert(sta.stats().tx_data == 2u);
+
+    /* RX Block Ack setup on TID 0. */
+    assert(sta.sta_add_rx_ba(0u, 123u, 64u));
+    assert(sta.stats().rx_ba_sessions == 1u);
+
+    sta.sta_leave();
+    assert(!sta.active() && !sta.associated());
+    dptx.teardown(ctx);
+  }
+
+  pass("Concurrent Wi-Fi STA & WMI scan (WMI keys/scan, HW-decrypt CCMP hdr, PMF mgmt IV, full QcaStation mock)");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2522,6 +2856,7 @@ int main(int argc, char **argv) {
   test_dptx_multipeer_session();
   test_serve_and_dptx_robustness();
   test_aligned_dma_large_page_free_and_trim_helpers();
+  test_concurrent_sta_and_scan();
   test_stage3_e2e_simulation(fw_dir);
   std::printf("qcaradio_selftest: %d suites passed\n", g_passed);
   return 0;

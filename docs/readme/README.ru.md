@@ -233,7 +233,7 @@
 | **Intel** | `iwmradio` | AC 8265 · 8000 family<br><sub>8086:24FD</sub> | По запросу 🧪 | <img src="../badges/tier-bronze.png" alt="Bronze" height="24"><br><sub>Экспериментально: запуск, двусторонняя передача и возврат адаптера ещё не проверены на реальном 8265.</sub> |
 | **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0F7105B</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#670](https://github.com/zheznanohana/nekodrop/issues/670)</sub> |
 | **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · 80001EAC</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"><br><sub>[#743](https://github.com/zheznanohana/nekodrop/issues/743)</sub> |
-| **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0E617AA</sub> | По запросу | <img src="../badges/tier-silver.png" alt="Silver" height="24"> |
+| **Qualcomm** | `qcaradio` | WCN7850 · FastConnect 7800<br><sub>17CB:1107 · E0E617AA</sub> | Одновременно / По запросу 🧪 | <img src="../badges/tier-silver.png" alt="Silver" height="24"> |
 
 **[Поддержка и тесты ↗](https://nekodrop.studiozhe.com/cards/?lang=ru)** · Поддерживается / В работе / Не поддерживается · 2026-12-26
 <!-- cards:end -->

@@ -2,14 +2,22 @@
 #include "qca_serve.h"
 #include "qca_awdl.h"
 #include "qca_dptx.h"
+#include "qca_station.h"
 
 #include "pipe_server.h"
+#include "plat.h"
+#include "sta_wapi.h"
+#include "wifi_scan_policy.h"
+#include "wifi_sta.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -38,8 +46,113 @@ constexpr uint16_t kMaxDpBusyRetries = 512u;
 constexpr uint32_t kBriefIdleSpins = 8u;
 constexpr uint32_t kDpInflightWarnMs = 5000u;
 constexpr uint32_t kDpInflightStuckMs = 15000u;
+constexpr uint32_t kWmiCmdStartScan = 0x3001u;
+constexpr uint32_t kWmiCmdStopScan = 0x3002u;
+constexpr uint32_t kWmiEvScan = 0x3001u;
+
+struct BssSeen {
+  std::array<uint8_t, 6> bssid{};
+  std::string ssid;
+  uint8_t channel = 0;
+  int8_t dbm = -127;
+  std::string security;
+  uint64_t seen_ms = 0;
+};
+
+std::string mac_hex_lower(const uint8_t *m) {
+  char s[18];
+  std::snprintf(s, sizeof(s), "%02x:%02x:%02x:%02x:%02x:%02x",
+                m[0], m[1], m[2], m[3], m[4], m[5]);
+  return s;
+}
+
+std::string bytes_to_hex(const std::string &s) {
+  std::string out;
+  out.reserve(s.size() * 2u);
+  char h[3];
+  for (unsigned char c : s) {
+    std::snprintf(h, sizeof(h), "%02x", c);
+    out += h;
+  }
+  return out;
+}
+
+void record_bss_from_mgmt(std::map<std::string, BssSeen> &bss_map, const qca::RxFrame &rf,
+                          uint64_t now_ms) {
+  if (rf.dot11.size() < 36u) return;
+  const uint8_t sub = rf.dot11[0] & 0xFCu;
+  if (sub != 0x80u && sub != 0x50u) return; /* beacon or probe response */
+  const std::string key = mac_hex_lower(rf.dot11.data() + 16u);
+  if (bss_map.size() >= 256u && bss_map.find(key) == bss_map.end()) return;
+  BssSeen &b = bss_map[key];
+  std::memcpy(b.bssid.data(), rf.dot11.data() + 16u, 6u);
+  const uint8_t *ies = rf.dot11.data() + 36u;
+  const size_t n = rf.dot11.size() - 36u;
+  uint8_t ch = freq_mhz_to_channel(rf.freq_mhz);
+  for (size_t i = 0u; i + 2u <= n;) {
+    const uint8_t id = ies[i], l = ies[i + 1u];
+    if (i + 2u + l > n) break;
+    if (id == 0u) wifi_scan::note_ssid(b.ssid, ies + i + 2u, l);
+    else if ((id == 3u || id == 61u) && l >= 1u && ies[i + 2u] != 0u) ch = ies[i + 2u];
+    i += 2u + l;
+  }
+  b.channel = ch;
+  b.dbm = rf.rssi_dbm ? rf.rssi_dbm : static_cast<int8_t>(-127);
+  const uint16_t cap =
+      static_cast<uint16_t>(rf.dot11[34]) | (static_cast<uint16_t>(rf.dot11[35]) << 8);
+  b.security = format_bss_security({ies, n}, cap);
+  b.seen_ms = now_ms;
+}
+
+static constexpr uint16_t kAllScanFreqsMhz[] = {
+    2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+    5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320, 5500, 5520, 5540, 5560, 5580,
+    5600, 5620, 5640, 5660, 5680, 5700, 5720, 5745, 5765, 5785, 5805, 5825};
 
 } // namespace
+
+std::string format_bss_security(std::span<const uint8_t> ies, uint16_t capability) {
+  bool psk = false, sae = false, dot1x = false, rsn = false, owe = false;
+  const uint8_t *p = ies.data();
+  const size_t len = ies.size();
+  for (size_t i = 0u; i + 2u <= len;) {
+    const uint8_t id = p[i], n = p[i + 1u];
+    if (i + 2u + n > len) break;
+    if (id == 68u) {
+      return sta_wapi::offers_cert(p + i, 2u + n)
+                 ? (sta_wapi::offers_psk(p + i, 2u + n) ? "wapi-mixed" : "wapi-cert")
+                 : (sta_wapi::offers_psk(p + i, 2u + n) ? "wapi-psk" : "wapi-unsupported");
+    }
+    if (id == 48u && n >= 8u) {
+      rsn = true;
+      const uint8_t *r = p + i + 2u;
+      size_t o = 6u;
+      const unsigned pc = static_cast<unsigned>(r[o]) | (static_cast<unsigned>(r[o + 1u]) << 8);
+      o += 2u + 4u * pc;
+      if (o + 2u <= n) {
+        const unsigned ac = static_cast<unsigned>(r[o]) | (static_cast<unsigned>(r[o + 1u]) << 8);
+        o += 2u;
+        for (unsigned k = 0u; k < ac && o + 4u <= n; ++k, o += 4u) {
+          if (r[o] != 0x00u || r[o + 1u] != 0x0Fu || r[o + 2u] != 0xACu) continue;
+          if (r[o + 3u] == 2u || r[o + 3u] == 6u) psk = true;
+          else if (r[o + 3u] == 8u) sae = true;
+          else if (r[o + 3u] == 18u) owe = true;
+          else if (r[o + 3u] == 1u || r[o + 3u] == 5u || r[o + 3u] == 12u) dot1x = true;
+        }
+      }
+    }
+    i += 2u + n;
+  }
+  if (rsn) {
+    if (psk && sae) return "wpa2/3-psk";
+    if (sae) return "wpa3-sae";
+    if (psk) return "wpa2-psk";
+    if (owe) return "owe";
+    if (dot1x) return "802.1x";
+    return "rsn";
+  }
+  return (capability & 0x10u) ? "wep" : "open";
+}
 
 void VdevRecoveryState::reset(uint64_t now_ms) {
   last_rx_total = 0u;
@@ -447,13 +560,14 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
 
   std::array<uint8_t, 6> self_mac = ctx.hw_mac;
   self_mac[0] |= 0x02u; /* locally administered AWDL address */
+  const uint32_t awdl_bcn_tu = cfg.sta_config_path.empty() ? 30000u : 100u;
   if (!mon.setup_vdev(ctx, cfg.channel, vtype,
                       self_mac, kAwdlBssid, true /* DBS request */, false /* promisc */,
                       false /* mnt_filter */, true /* vif_offload */,
                       vtype == MonVdevType::Ap /* bcn_tmpl */,
                       error, log, (cfg.dp_tx && cfg.dp_raw) ? 0u : 1u,
                       cfg.dp_tx && cfg.dp_vht80, cfg.dp_tx && cfg.dp_ba_mode,
-                      cfg.dp_tx && cfg.dp_wmm_aggr, use_sta_tdls)) {
+                      cfg.dp_tx && cfg.dp_wmm_aggr, use_sta_tdls, awdl_bcn_tu)) {
     mon.teardown(ctx, log);
     return false;
   }
@@ -478,15 +592,64 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
     dcfg.peer_type = use_sta_tdls ? 2u : (use_ndi ? 4u : 0u);
     if (dptx.init(ctx, 0u, 0u, dcfg, derr, log)) {
       dp_tx_on = true;
-      mon.set_wmi_event_cb([&](uint32_t id, std::span<const uint8_t> body) {
-        dptx.on_wmi_event(id, body, log);
-      });
     } else {
       emit(log, "radio: serve: dp_tx init failed (falling back to MGMT_TX): " + derr);
     }
   }
 
-  /* All firmware, CE, DP, RX, and DP-TX DMA rings are permanently allocated by this point;
+  /* Concurrent Wi-Fi station (vdev_id = 1): allocate its 1-peer REO queue descriptor DMA
+   * BEFORE ctx.dma.trim_unused() releases excess AWE pages back to Windows. */
+  std::unique_ptr<QcaStation> qca_sta;
+  if (dp_tx_on && !cfg.sta_config_path.empty()) {
+    qca_sta = std::make_unique<QcaStation>(ctx, mon, dptx, log);
+    std::string serr;
+    if (!qca_sta->init(serr)) {
+      emit(log, "radio: station: QcaStation init failed: " + serr);
+      emit(log, "radio: event: wifi failed");
+      qca_sta.reset();
+    }
+  }
+
+  struct ScanState {
+    bool active = false;
+    bool background = false;
+    bool completed = false;
+    bool failed = false;
+    uint32_t scan_id = 0xA100u;
+    uint32_t req_id = 1u;
+    uint64_t started_ms = 0;
+  } scan_st;
+  struct HeldScan {
+    bool waiting = false;
+    bool background = false;
+    std::vector<uint8_t> ssid;
+    uint64_t asked_us = 0;
+  } held_scan;
+  std::map<std::string, BssSeen> bss_map;
+
+  mon.set_wmi_event_cb([&](uint32_t id, std::span<const uint8_t> body) {
+    if (dp_tx_on) dptx.on_wmi_event(id, body, log);
+    if (qca_sta) qca_sta->on_wmi_event(id, body);
+    if (id == kWmiEvScan) {
+      WmiScanEvent sev{};
+      if (parse_wmi_scan_event(body, sev) && scan_st.active && sev.scan_id == scan_st.scan_id) {
+        if ((sev.event_type & (1u << 1)) != 0u || (sev.event_type & (1u << 4)) != 0u) {
+          scan_st.completed = true;
+        } else if ((sev.event_type & (1u << 6)) != 0u) {
+          scan_st.failed = true;
+          scan_st.completed = true;
+        }
+      }
+    }
+  });
+  if (dp_tx_on && qca_sta) {
+    dptx.set_htt_fallback_cb([&](std::span<const uint8_t> body) { qca_sta->on_htt_event(body); });
+    dptx.set_sta_tx_done_cb([&](bool acked, uint32_t reason, uint32_t rate_stats) {
+      qca_sta->on_tx_done(acked, reason, rate_stats);
+    });
+  }
+
+  /* All firmware, CE, DP, RX, DP-TX, and STA DMA rings are permanently allocated by this point;
    * return every unused AWE page back to Windows before entering the steady-state serve loop. */
   if (const size_t trimmed = ctx.dma.trim_unused(); trimmed > 0u) {
     emit(log, "radio: dma pool trimmed: released " + std::to_string(trimmed) + " pages (" +
@@ -496,9 +659,81 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   std::atomic<bool> loop_done{false};
   auto stopping = [&]() -> bool { return stop_flag.load() || loop_done.load(); };
 
+  std::unique_ptr<WifiStation> wifi_sta;
+  WifiStation::State published_wifi = WifiStation::State::Idle;
+  uint64_t wifi_running_since_us = 0u;
+  std::mutex tap_tx_mu;
+  std::deque<std::vector<uint8_t>> tap_tx_q;
+  HANDLE tap_tx_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  std::thread tap_thread;
+
+  if (!cfg.sta_config_path.empty()) {
+    StaConfig sta_cfg{};
+    std::string cfg_err;
+    const bool loaded = sta_cfg.load(cfg.sta_config_path, cfg_err);
+    /* The file holds the Wi-Fi password: remove immediately once read. */
+    DeleteFileA(cfg.sta_config_path.c_str());
+    if (!loaded) {
+      emit(log, "radio: station config: " + cfg_err);
+      emit(log, "radio: event: wifi failed");
+      qca_sta.reset();
+    } else if (qca_sta) {
+      sta_cfg.block_ack = true;
+      /* Default the STA air MAC to the card's factory MAC (distinct from AWDL's locally
+       * administered self_mac) so the AP and WCN7850 MAC filter never see OpenVPN's 00:FF TAP MAC. */
+      if (!sta_cfg.has_mac) {
+        std::memcpy(sta_cfg.mac, ctx.hw_mac.data(), 6u);
+        sta_cfg.has_mac = true;
+      }
+      auto sta_log = [&](const std::string &line) { emit(log, "radio: " + line); };
+      wifi_sta = std::make_unique<WifiStation>(*qca_sta, sta_log);
+      if (!wifi_sta->start(sta_cfg, cfg_err)) {
+        emit(log, "radio: station: " + cfg_err);
+        emit(log, "radio: event: wifi failed");
+        wifi_sta.reset();
+        qca_sta.reset();
+        if (ctx.is_fw_crashed()) {
+          error = "firmware crashed during station start" + ctx.diag_suffix();
+          return false;
+        }
+      } else {
+        char smsg[192];
+        std::snprintf(smsg, sizeof(smsg),
+                      "radio: station: joining \"%s\" on ch=%u beside AWDL ch=%u (%s)",
+                      sta_cfg.ssid.c_str(), sta_cfg.channel, cfg.channel,
+                      sta_cfg.channel <= 14u ? "DBS 2.4G+5G"
+                                             : (sta_cfg.channel == cfg.channel ? "same-channel"
+                                                                               : "MCC 5G+5G"));
+        emit(log, smsg);
+        WifiStation *sta_ptr = wifi_sta.get();
+        tap_thread = std::thread([&, sta_ptr]() {
+          std::vector<uint8_t> eth;
+          while (!stopping()) {
+            if (!sta_ptr->tap().read(eth, 100u)) {
+              Sleep(5u);
+              continue;
+            }
+            if (!eth.empty()) {
+              {
+                std::lock_guard<std::mutex> lk(tap_tx_mu);
+                if (tap_tx_q.size() < 2048u) tap_tx_q.push_back(std::move(eth));
+                eth = std::vector<uint8_t>();
+              }
+              if (tap_tx_ev) SetEvent(tap_tx_ev);
+            }
+          }
+        });
+      }
+    }
+  }
+
   PipeServer pipe(cfg.pipe_name, stopping, true /* enable_shm */);
   if (!pipe.valid()) {
     error = "cannot create pipe " + cfg.pipe_name + " (gle=" + std::to_string(GetLastError()) + ")";
+    loop_done.store(true);
+    if (tap_thread.joinable()) tap_thread.join();
+    if (tap_tx_ev) CloseHandle(tap_tx_ev);
+    if (wifi_sta) wifi_sta->stop();
     if (dp_tx_on) dptx.teardown(ctx, log);
     mon.teardown(ctx, log);
     return false;
@@ -670,7 +905,20 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   });
 
   auto on_frame = [&](const RxFrame &rf) {
-    if (!client_connected.load() || rf.dot11.size() < 24u) return;
+    if (rf.dot11.size() < 24u) return;
+    const uint64_t rx_now_ms = ctx.bus.now_ms();
+    if (rf.source == RxFrameSource::WmiMgmt) {
+      record_bss_from_mgmt(bss_map, rf, rx_now_ms);
+    }
+    if (wifi_sta && qca_sta && qca_sta->active()) {
+      ::RxFrame sta_rx{};
+      if (qca_sta->prepare_rx(rf, sta_rx) && wifi_sta->owns(sta_rx)) {
+        wifi_sta->on_frame(sta_rx);
+        /* Do not flood awdld's pipe with infrastructure Wi-Fi traffic unless AWDL BSSID. */
+        if (std::memcmp(rf.dot11.data() + 16u, kAwdlBssid.data(), 6u) != 0) return;
+      }
+    }
+    if (!client_connected.load()) return;
     if (log && logged_rx_ba < 32u) {
       const std::string ba = describe_ba_frame(rf.dot11);
       if (!ba.empty()) {
@@ -793,7 +1041,7 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
                         vtype == MonVdevType::Ap /* bcn_tmpl */, rerr, log,
                         (cfg.dp_tx && cfg.dp_raw) ? 0u : 1u, cfg.dp_tx && cfg.dp_vht80,
                         cfg.dp_tx && cfg.dp_ba_mode, cfg.dp_tx && cfg.dp_wmm_aggr,
-                        use_sta_tdls)) {
+                        use_sta_tdls, awdl_bcn_tu)) {
       return false;
     }
     if (cfg.mgmt_rate_mbps != 0u) {
@@ -816,6 +1064,60 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
     ctx.bus.sleep_ms(1u);
   };
 
+  auto start_fw_scan = [&](const std::vector<uint8_t> &ssid, bool background) {
+    if (scan_st.active) return;
+    const uint64_t now_ms = ctx.bus.now_ms();
+    if (background && last_data_ms > 0u && now_ms >= last_data_ms && now_ms - last_data_ms < 15000u) {
+      emit(log, "radio: scan: yielded to active AirDrop traffic");
+      emit(log, "radio: event: scan-interrupted air-drop");
+      return;
+    }
+    scan_st.scan_id = 0xA100u + ((scan_st.scan_id + 1u) & 0xFFu);
+    ++scan_st.req_id;
+    uint8_t sbuf[512] = {};
+    const uint32_t slen = build_wmi_start_scan(
+        sbuf, sizeof(sbuf), 0u, scan_st.scan_id, scan_st.req_id,
+        std::span<const uint16_t>(kAllScanFreqsMhz,
+                                  sizeof(kAllScanFreqsMhz) / sizeof(kAllScanFreqsMhz[0])),
+        ssid, 110u /* active ms */, 130u /* passive ms */);
+    if (slen == 0u || !ctx.send_wmi(kWmiCmdStartScan, sbuf, slen, "START_SCAN(multi)")) {
+      emit(log, "radio: scan: WMI_START_SCAN send failed");
+      emit(log, "radio: event: scan-interrupted retune");
+      return;
+    }
+    scan_st.active = true;
+    scan_st.background = background;
+    scan_st.completed = false;
+    scan_st.failed = false;
+    scan_st.started_ms = now_ms;
+    emit(log, "radio: event: scan-started");
+  };
+
+  auto finish_fw_scan = [&]() {
+    if (!scan_st.active) return;
+    const bool failed = scan_st.failed;
+    const uint64_t started_ms = scan_st.started_ms;
+    scan_st.active = false;
+    scan_st.completed = false;
+    scan_st.failed = false;
+    if (failed) {
+      emit(log, "radio: scan: firmware reported scan start failed");
+      emit(log, "radio: event: scan-interrupted retune");
+      return;
+    }
+    uint32_t count = 0u;
+    for (const auto &[bssid, b] : bss_map) {
+      if (b.seen_ms < started_ms || b.ssid.empty() || b.channel == 0u) continue;
+      char line[256];
+      std::snprintf(line, sizeof(line), "radio: event: bss %s %u %d %s %s",
+                    bssid.c_str(), b.channel, static_cast<int>(b.dbm),
+                    b.security.c_str(), bytes_to_hex(b.ssid).c_str());
+      emit(log, line);
+      ++count;
+    }
+    emit(log, "radio: event: scan-done " + std::to_string(count));
+  };
+
   while (!stop_flag.load()) {
     const uint64_t now_loop = ctx.bus.now_ms();
     if (cfg.run_seconds > 0u && now_loop - t_start >= limit_ms) break;
@@ -830,6 +1132,75 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
       error = "firmware crashed in serve loop" + ctx.diag_suffix();
       ok = false;
       break;
+    }
+
+    /* Drain NekoDropService stdin commands ("rejoin", "scan [hex]", "scan-bg [hex]"). */
+    if (cfg.stdin_cmds) {
+      StdinCommand sc{};
+      while (cfg.stdin_cmds->pop(sc)) {
+        if (sc.kind == StdinCommand::Kind::Rejoin) {
+          if (wifi_sta) {
+            emit(log, "radio: event: wifi-stall");
+            wifi_sta->rejoin("the gateway stopped answering");
+          }
+        } else if (sc.kind == StdinCommand::Kind::Scan || sc.kind == StdinCommand::Kind::ScanBg) {
+          if (!held_scan.waiting) held_scan.asked_us = now_us();
+          held_scan.waiting = true;
+          held_scan.background = (sc.kind == StdinCommand::Kind::ScanBg);
+          held_scan.ssid = std::move(sc.ssid);
+        }
+      }
+    }
+    if (held_scan.waiting && !scan_st.active) {
+      const bool sta_joining =
+          wifi_sta && (wifi_sta->state() == WifiStation::State::Listening ||
+                       wifi_sta->state() == WifiStation::State::Authenticating ||
+                       wifi_sta->state() == WifiStation::State::Associating ||
+                       wifi_sta->state() == WifiStation::State::Handshake);
+      const bool sta_running = wifi_sta && wifi_sta->state() == WifiStation::State::Running;
+      const uint64_t t_us = now_us();
+      const uint64_t run_us =
+          (sta_running && wifi_running_since_us > 0u && t_us >= wifi_running_since_us)
+              ? (t_us - wifi_running_since_us)
+              : 0u;
+      const uint64_t idle_us = (last_data_ms > 0u && now_loop >= last_data_ms)
+                                   ? (now_loop - last_data_ms) * 1000ull
+                                   : UINT64_MAX;
+      if (!wifi_scan::must_wait(sta_joining, sta_running, run_us,
+                                t_us >= held_scan.asked_us ? (t_us - held_scan.asked_us) : 0u,
+                                held_scan.background, idle_us)) {
+        held_scan.waiting = false;
+        start_fw_scan(held_scan.ssid, held_scan.background);
+      }
+    }
+    if (scan_st.active && (scan_st.completed || now_loop - scan_st.started_ms >= 15000u)) {
+      if (!scan_st.completed) {
+        uint8_t stbuf[24] = {};
+        const uint32_t stlen = build_wmi_stop_scan(stbuf, 0u, scan_st.scan_id, scan_st.req_id, 1u);
+        ctx.send_wmi(kWmiCmdStopScan, stbuf, stlen, "STOP_SCAN(timeout)");
+      }
+      finish_fw_scan();
+    }
+
+    /* Drain TAP Ethernet frames into WifiStation with TX doorbell batching. */
+    uint32_t sta_tx_work = 0u;
+    if (wifi_sta) {
+      std::deque<std::vector<uint8_t>> local_tap;
+      {
+        std::lock_guard<std::mutex> lk(tap_tx_mu);
+        for (int k = 0; k < 64 && !tap_tx_q.empty(); ++k) {
+          local_tap.push_back(std::move(tap_tx_q.front()));
+          tap_tx_q.pop_front();
+        }
+      }
+      if (!local_tap.empty()) {
+        wifi_sta->begin_tx_batch();
+        for (const auto &eth : local_tap) {
+          wifi_sta->on_ethernet(eth.data(), eth.size());
+          ++sta_tx_work;
+        }
+        wifi_sta->flush_tx();
+      }
     }
 
     uint32_t tx_reqs = 0;
@@ -1072,6 +1443,29 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
     }
     pipe.flush_send();
 
+    /* Drive concurrent WifiStation state machine, state events, and ADDBA / SA-Query replies. */
+    if (wifi_sta && qca_sta) {
+      if (!scan_st.active || wifi_sta->state() != WifiStation::State::Failed) {
+        wifi_sta->tick(now_us());
+      }
+      if (wifi_sta->state() != published_wifi) {
+        published_wifi = wifi_sta->state();
+        if (published_wifi == WifiStation::State::Running) wifi_running_since_us = now_us();
+        if (published_wifi == WifiStation::State::Failed && !wifi_sta->unsupported().empty()) {
+          emit(log, "radio: event: wifi-unsupported " + wifi_sta->unsupported());
+        }
+        emit(log, std::string("radio: event: wifi ") + wifi_sta->state_name());
+      }
+      std::vector<uint8_t> ans;
+      while (wifi_sta->take_addba(ans)) {
+        TxRate r{};
+        r.kind = TxRate::Legacy;
+        r.mbps_x2 = 12u;
+        qca_sta->sta_transmit(ans.data(), ans.size(), r, (ans.size() >= 2u && (ans[1] & 0x40u) != 0u));
+        ++did_tx;
+      }
+    }
+
     const uint64_t now = ctx.bus.now_ms();
     const uint32_t mgmt_oldest_inflight_ms = mon.oldest_mgmt_inflight_age_ms(now);
     if (mgmt_oldest_inflight_ms >= kDpInflightWarnMs) {
@@ -1217,25 +1611,53 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
                     static_cast<unsigned long long>(tx_failed_total));
       log(std_line);
       log(sb);
+      if (wifi_sta && qca_sta) {
+        const auto &ss = qca_sta->stats();
+        const auto &rx = wifi_sta->rx_stats();
+        char wsb[320];
+        std::snprintf(wsb, sizeof(wsb),
+                      "radio: wifi: %s ch=%u tap_rx=%llu tap_tx=%llu sta_tx=%llu/%llu(ack=%llu,fail=%llu) "
+                      "sta_rx=%llu/%llu(dec=%llu,undec=%llu) ba=%u rate=%s",
+                      wifi_sta->state_name(), qca_sta->sta_params().channel,
+                      static_cast<unsigned long long>(wifi_sta->rx_packets()),
+                      static_cast<unsigned long long>(wifi_sta->tx_packets()),
+                      static_cast<unsigned long long>(ss.tx_mgmt),
+                      static_cast<unsigned long long>(ss.tx_data),
+                      static_cast<unsigned long long>(ss.tx_acked),
+                      static_cast<unsigned long long>(ss.tx_failed),
+                      static_cast<unsigned long long>(ss.rx_mgmt),
+                      static_cast<unsigned long long>(ss.rx_data),
+                      static_cast<unsigned long long>(ss.rx_hw_dec),
+                      static_cast<unsigned long long>(rx.undecrypted),
+                      ss.rx_ba_sessions, format_tx_rate_stats(ss.last_tx_rate).c_str());
+        log(wsb);
+      }
     }
-    const bool has_immediate_queue_work = !mgmt_tx_q.empty() || !data_tx_q.empty();
+    const bool has_immediate_queue_work =
+        !mgmt_tx_q.empty() || !data_tx_q.empty() || (wifi_sta && wifi_sta->tx_pending());
     const bool has_pending_inflight =
         (dp_tx_on && dptx.stats().inflight > 0u) || mon.mgmt_inflight() > 0u;
     const uint64_t next_retry_due_ms = uc_retries.empty() ? 0u : uc_retries.front().due_ms;
     const ServeWaitDecision wait_dec =
-        decide_serve_wait(poll_work, tx_reqs, did_tx, has_immediate_queue_work,
+        decide_serve_wait(poll_work, tx_reqs + sta_tx_work, did_tx, has_immediate_queue_work,
                           has_pending_inflight, next_retry_due_ms, now, idle_spins);
     if (wait_dec.kind == ServeWaitKind::TimedWait) {
       HANDLE tx_ev = pipe.shm_tx_event();
-      if (tx_ev && hi_res_timer) {
-        if (pipe.arm_shm_tx_wait()) {
+      if (hi_res_timer && (tx_ev || tap_tx_ev)) {
+        const bool armed_shm = tx_ev ? pipe.arm_shm_tx_wait() : false;
+        if (!tx_ev || armed_shm) {
           LARGE_INTEGER due{};
           due.QuadPart = -10000LL * static_cast<LONGLONG>(wait_dec.wait_ms ? wait_dec.wait_ms : 1u);
           if (SetWaitableTimer(hi_res_timer, &due, 0, nullptr, nullptr, FALSE)) {
-            HANDLE waits[2] = {tx_ev, hi_res_timer};
-            WaitForMultipleObjects(2u, waits, FALSE, (wait_dec.wait_ms ? wait_dec.wait_ms : 1u) + 4u);
+            HANDLE waits[3]{};
+            DWORD nwait = 0u;
+            if (armed_shm) waits[nwait++] = tx_ev;
+            if (tap_tx_ev) waits[nwait++] = tap_tx_ev;
+            waits[nwait++] = hi_res_timer;
+            WaitForMultipleObjects(nwait, waits, FALSE,
+                                   (wait_dec.wait_ms ? wait_dec.wait_ms : 1u) + 4u);
           }
-          pipe.disarm_shm_tx_wait();
+          if (armed_shm) pipe.disarm_shm_tx_wait();
         }
       } else {
         sleep_1ms();
@@ -1248,9 +1670,17 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
   if (hi_res_timer) CloseHandle(hi_res_timer);
 
   loop_done.store(true);
+  if (tap_thread.joinable()) tap_thread.join();
+  if (tap_tx_ev) CloseHandle(tap_tx_ev);
   if (reader.joinable()) reader.join();
   pipe.drop_client();
+  if (wifi_sta) wifi_sta->stop();
   if (ok) {
+    if (scan_st.active) {
+      uint8_t stbuf[24] = {};
+      const uint32_t stlen = build_wmi_stop_scan(stbuf, 0u, scan_st.scan_id, scan_st.req_id, 1u);
+      ctx.send_wmi(kWmiCmdStopScan, stbuf, stlen, "STOP_SCAN(exit)");
+    }
     if (dp_tx_on) dptx.teardown(ctx, log, [&]() { mon.poll(ctx, {}, log); });
     mon.teardown(ctx, log);
   }
@@ -1272,6 +1702,331 @@ bool run_pipe_daemon(PostReadyContext &ctx, const PipeDaemonConfig &cfg,
     log(sb);
   }
   return ok;
+}
+
+bool run_dual_vdev_probe(PostReadyContext &ctx, uint16_t awdl_channel, std::string &error,
+                         const LogFn &log) {
+  if (channel_to_freq_mhz(awdl_channel) == 0u) {
+    error = "unsupported AWDL channel " + std::to_string(awdl_channel);
+    return false;
+  }
+
+  QcaMonSession mon;
+  if (!mon.setup_rx_datapath(ctx, false, false /* normal STA filter */, error, log)) return false;
+
+  std::array<uint8_t, 6> awdl_mac = ctx.hw_mac;
+  awdl_mac[0] |= 0x02u;
+  if (!mon.setup_vdev(ctx, awdl_channel, MonVdevType::Sta, awdl_mac, kAwdlBssid,
+                      true /* DBS */, false, false, true, false, error, log, 1u,
+                      awdl_channel > 14u, true, true, true, 100u)) {
+    mon.teardown(ctx, log);
+    return false;
+  }
+
+  QcaDpTxSession dptx;
+  DpTxConfig dcfg{};
+  dcfg.encrypt_open = true;
+  dcfg.use_vht80 = (awdl_channel > 14u);
+  dcfg.peer_type = 2u; /* TDLS */
+  if (!dptx.init(ctx, 0u, 0u, dcfg, error, log)) {
+    mon.teardown(ctx, log);
+    return false;
+  }
+
+  QcaStation sta(ctx, mon, dptx, log);
+  if (!sta.init(error)) {
+    dptx.teardown(ctx, log);
+    mon.teardown(ctx, log);
+    return false;
+  }
+
+  volatile bool scan_started = false;
+  volatile bool scan_done = false;
+  volatile bool scan_failed = false;
+  uint32_t scan_ev_count = 0u;
+  constexpr uint32_t kProbeScanId = 0xA201u;
+
+  mon.set_wmi_event_cb([&](uint32_t id, std::span<const uint8_t> body) {
+    dptx.on_wmi_event(id, body, log);
+    sta.on_wmi_event(id, body);
+    if (id == kWmiEvScan) {
+      WmiScanEvent sev{};
+      if (parse_wmi_scan_event(body, sev) && sev.scan_id == kProbeScanId) {
+        ++scan_ev_count;
+        if ((sev.event_type & (1u << 0)) != 0u) scan_started = true;
+        if ((sev.event_type & (1u << 1)) != 0u || (sev.event_type & (1u << 4)) != 0u) {
+          scan_done = true;
+        }
+        if ((sev.event_type & (1u << 6)) != 0u) {
+          scan_failed = true;
+          scan_done = true;
+        }
+      }
+    }
+  });
+  dptx.set_htt_fallback_cb([&](std::span<const uint8_t> body) { sta.on_htt_event(body); });
+  dptx.set_sta_tx_done_cb([&](bool acked, uint32_t reason, uint32_t rate_stats) {
+    sta.on_tx_done(acked, reason, rate_stats);
+  });
+
+  if (const size_t trimmed = ctx.dma.trim_unused(); trimmed > 0u) {
+    emit(log, "radio: dual-probe: dma pool trimmed (" + std::to_string((trimmed * 4u) / 1024u) +
+                  " MiB released)");
+  }
+
+  /* Phase A: Multi-channel firmware WMI_START_SCAN while vdev=0 is active on AWDL channel. */
+  std::map<std::string, BssSeen> bss_map;
+    uint32_t scan_rx_total = 0u, scan_rx_bcn = 0u, scan_rx_presp = 0u;
+    auto on_scan_rx = [&](const qca::RxFrame &rf) {
+      ++scan_rx_total;
+      if (rf.source == RxFrameSource::WmiMgmt) {
+        if (rf.dot11.size() >= 24u) {
+          const uint8_t sub = rf.dot11[0] & 0xFCu;
+          if (sub == 0x80u) ++scan_rx_bcn;
+          else if (sub == 0x50u) ++scan_rx_presp;
+        }
+        record_bss_from_mgmt(bss_map, rf, ctx.bus.now_ms());
+      }
+    };
+
+  uint8_t sbuf[512] = {};
+  const uint32_t slen = build_wmi_start_scan(
+      sbuf, sizeof(sbuf), 0u, kProbeScanId, 1u,
+      std::span<const uint16_t>(kAllScanFreqsMhz,
+                                sizeof(kAllScanFreqsMhz) / sizeof(kAllScanFreqsMhz[0])),
+      {}, 110u, 130u);
+  if (slen == 0u || !ctx.send_wmi(kWmiCmdStartScan, sbuf, slen, "START_SCAN(dual-probe)")) {
+    error = "WMI_START_SCAN send failed";
+    dptx.teardown(ctx, log);
+    mon.teardown(ctx, log);
+    return false;
+  }
+  const uint64_t t_scan0 = ctx.bus.now_ms();
+  while (!scan_done && !ctx.is_fw_crashed() && ctx.bus.now_ms() - t_scan0 < 12000u) {
+    mon.poll(ctx, on_scan_rx, log);
+    ctx.bus.sleep_ms(2u);
+  }
+  const uint64_t scan_dt = ctx.bus.now_ms() - t_scan0;
+  if (ctx.is_fw_crashed()) {
+    error = "firmware crashed during WMI_START_SCAN" + ctx.diag_suffix();
+    return false;
+  }
+
+  uint32_t aps_2g = 0u, aps_5g = 0u;
+  const BssSeen *best_2g = nullptr;
+  const BssSeen *best_5g_same = nullptr;
+  const BssSeen *best_5g_cross = nullptr;
+  for (const auto &[k, b] : bss_map) {
+    if (b.channel == 0u) continue;
+    if (b.channel <= 14u) {
+      ++aps_2g;
+      if (!best_2g || b.dbm > best_2g->dbm) best_2g = &b;
+    } else {
+      ++aps_5g;
+      if (b.channel == awdl_channel) {
+        if (!best_5g_same || b.dbm > best_5g_same->dbm) best_5g_same = &b;
+      } else {
+        if (!best_5g_cross || b.dbm > best_5g_cross->dbm) best_5g_cross = &b;
+      }
+    }
+  }
+  {
+    const auto &mst = mon.stats();
+    char sb[288];
+    std::snprintf(sb, sizeof(sb),
+                  "radio: dual-probe: SCAN %s dt=%llums evs=%u started=%d failed=%d "
+                  "rx=%u(bcn=%u,presp=%u,mraw=%u,mfail=%u) total_ap=%zu (2.4G=%u, 5G=%u)",
+                  scan_done ? "COMPLETE" : "TIMEOUT", static_cast<unsigned long long>(scan_dt),
+                  scan_ev_count, scan_started ? 1 : 0, scan_failed ? 1 : 0, scan_rx_total,
+                  scan_rx_bcn, scan_rx_presp, mst.wmi_mgmt_raw, mst.wmi_mgmt_fail, bss_map.size(),
+                  aps_2g, aps_5g);
+    emit(log, sb);
+  }
+  if (bss_map.empty() && !ctx.is_fw_crashed()) {
+    /* Fallback check: test scanning via dedicated unassociated STA vdev_id=2 (ath12k scan_vdev). */
+    uint8_t cv[160] = {};
+    const uint32_t tx_c = ctx.wmi.caps.tx_chain_mask ? ctx.wmi.caps.tx_chain_mask : 3u;
+    const uint32_t rx_c = ctx.wmi.caps.rx_chain_mask ? ctx.wmi.caps.rx_chain_mask : 3u;
+    std::array<uint8_t, 6> scan_mac = ctx.hw_mac;
+    scan_mac[0] |= 0x02u;
+    scan_mac[5] ^= 0x01u;
+    const uint32_t cvlen =
+        build_wmi_vdev_create(cv, sizeof(cv), 2u, MonVdevType::Sta, scan_mac, 0u, tx_c, rx_c);
+    if (cvlen > 0u && ctx.send_wmi(0x5001u, cv, cvlen, "VDEV_CREATE(scan2)")) {
+      scan_started = false;
+      scan_done = false;
+      scan_failed = false;
+      scan_ev_count = 0u;
+      scan_rx_total = scan_rx_bcn = scan_rx_presp = 0u;
+      const uint32_t slen2 = build_wmi_start_scan(
+          sbuf, sizeof(sbuf), 2u, kProbeScanId, 2u,
+          std::span<const uint16_t>(kAllScanFreqsMhz,
+                                    sizeof(kAllScanFreqsMhz) / sizeof(kAllScanFreqsMhz[0])),
+          {}, 110u, 130u);
+      if (slen2 > 0u && ctx.send_wmi(kWmiCmdStartScan, sbuf, slen2, "START_SCAN(vdev2)")) {
+        const uint64_t t2 = ctx.bus.now_ms();
+        while (!scan_done && !ctx.is_fw_crashed() && ctx.bus.now_ms() - t2 < 12000u) {
+          mon.poll(ctx, on_scan_rx, log);
+          ctx.bus.sleep_ms(2u);
+        }
+        aps_2g = 0u;
+        aps_5g = 0u;
+        best_2g = best_5g_same = best_5g_cross = nullptr;
+        for (const auto &[k, b] : bss_map) {
+          if (b.channel == 0u) continue;
+          if (b.channel <= 14u) {
+            ++aps_2g;
+            if (!best_2g || b.dbm > best_2g->dbm) best_2g = &b;
+          } else {
+            ++aps_5g;
+            if (b.channel == awdl_channel) {
+              if (!best_5g_same || b.dbm > best_5g_same->dbm) best_5g_same = &b;
+            } else {
+              if (!best_5g_cross || b.dbm > best_5g_cross->dbm) best_5g_cross = &b;
+            }
+          }
+        }
+        char sb2[256];
+        std::snprintf(sb2, sizeof(sb2),
+                      "radio: dual-probe: SCAN(vdev2) %s dt=%llums evs=%u rx=%u(bcn=%u,presp=%u) "
+                      "total_ap=%zu (2.4G=%u, 5G=%u)",
+                      scan_done ? "COMPLETE" : "TIMEOUT",
+                      static_cast<unsigned long long>(ctx.bus.now_ms() - t2), scan_ev_count,
+                      scan_rx_total, scan_rx_bcn, scan_rx_presp, bss_map.size(), aps_2g, aps_5g);
+        emit(log, sb2);
+      }
+      uint8_t dv[8] = {};
+      build_wmi_vdev_delete(dv, 2u);
+      ctx.send_wmi(0x5002u, dv, 8u, "VDEV_DELETE(scan2)");
+      const uint64_t td = ctx.bus.now_ms();
+      while (!ctx.is_fw_crashed() && ctx.bus.now_ms() - td < 100u) {
+        mon.poll(ctx, {}, log);
+        ctx.bus.sleep_ms(2u);
+      }
+    }
+  }
+
+  /* Phase B: Test dual-VDEV STA (vdev=1) coexistence across DBS 2.4G, 5G same-ch, and 5G MCC. */
+  struct ProbeTarget {
+    const char *label;
+    uint8_t ch;
+    std::array<uint8_t, 6> bssid;
+    bool real_ap;
+  };
+  std::vector<ProbeTarget> targets;
+  if (best_2g) {
+    targets.push_back({"DBS-2.4G", best_2g->channel, best_2g->bssid, true});
+  } else {
+    targets.push_back({"DBS-2.4G(synth)", 6u, {0x02, 0x11, 0x22, 0x33, 0x44, 0x06}, false});
+  }
+  if (best_5g_same) {
+    targets.push_back({"SAME-5G", best_5g_same->channel, best_5g_same->bssid, true});
+  } else {
+    targets.push_back({"SAME-5G(synth)", static_cast<uint8_t>(awdl_channel),
+                       {0x02, 0x11, 0x22, 0x33, 0x44, 0x95}, false});
+  }
+  if (best_5g_cross) {
+    targets.push_back({"MCC-5G", best_5g_cross->channel, best_5g_cross->bssid, true});
+  } else {
+    const uint8_t cross_ch = (awdl_channel == 149u) ? 36u : 149u;
+    targets.push_back({"MCC-5G(synth)", cross_ch, {0x02, 0x11, 0x22, 0x33, 0x44, 0x24}, false});
+  }
+
+  bool all_ok = scan_done && !scan_failed;
+  for (const ProbeTarget &tgt : targets) {
+    StaParams sp{};
+    std::memcpy(sp.bssid, tgt.bssid.data(), 6u);
+    std::memcpy(sp.addr, ctx.hw_mac.data(), 6u); /* distinct factory MAC on vdev=1 */
+    sp.channel = tgt.ch;
+    sp.width = 20u;
+
+    const bool joined = sta.sta_join(sp);
+    if (!joined || ctx.is_fw_crashed()) {
+      emit(log, std::string("radio: dual-probe: [") + tgt.label + "] ch=" +
+                    std::to_string(tgt.ch) + " sta_join FAILED");
+      all_ok = false;
+      if (ctx.is_fw_crashed()) {
+        error = std::string("firmware crashed in dual-VDEV ") + tgt.label + ctx.diag_suffix();
+        return false;
+      }
+      continue;
+    }
+
+    /* Send directed Probe Request on vdev=1 and an AWDL Action frame on vdev=0. */
+    std::vector<uint8_t> preq(24u, 0u);
+    preq[0] = 0x40u;
+    std::memcpy(preq.data() + 4u, tgt.bssid.data(), 6u);
+    std::memcpy(preq.data() + 10u, ctx.hw_mac.data(), 6u);
+    std::memcpy(preq.data() + 16u, tgt.bssid.data(), 6u);
+    preq.push_back(0u);
+    preq.push_back(0u); /* wildcard SSID */
+    if (tgt.ch <= 14u) {
+      preq.insert(preq.end(), {1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24});
+    } else {
+      preq.insert(preq.end(), {1, 8, 0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C});
+    }
+    TxRate mr{};
+    mr.kind = TxRate::Legacy;
+    mr.mbps_x2 = 12u;
+    const int preq_rc = sta.sta_transmit(preq.data(), preq.size(), mr, false);
+
+    std::vector<uint8_t> awdl_fr(44u, 0u);
+    awdl_fr[0] = 0xD0u;
+    std::memset(awdl_fr.data() + 4u, 0xFF, 6u);
+    std::memcpy(awdl_fr.data() + 10u, awdl_mac.data(), 6u);
+    std::memcpy(awdl_fr.data() + 16u, kAwdlBssid.data(), 6u);
+    awdl_fr[24] = 127u; awdl_fr[25] = 0x00u; awdl_fr[26] = 0x17u;
+    awdl_fr[27] = 0xF2u; awdl_fr[28] = 0x08u; awdl_fr[29] = 0x10u;
+    int32_t awdl_tx_st = -1;
+    std::string aerr;
+    const bool awdl_tx_ok = mon.send_mgmt_tx(ctx, awdl_fr, 0u, awdl_tx_st, aerr, log, 500u);
+
+    uint32_t bcn_from_ap = 0u, presp_from_ap = 0u, mgmt_on_sta_ch = 0u, mgmt_on_awdl_ch = 0u;
+    const uint16_t sta_freq = channel_to_freq_mhz(tgt.ch);
+    const uint16_t awdl_freq = channel_to_freq_mhz(awdl_channel);
+    auto on_dual_rx = [&](const qca::RxFrame &rf) {
+      if (rf.dot11.size() < 24u) return;
+      if (rf.freq_mhz == sta_freq) ++mgmt_on_sta_ch;
+      if (rf.freq_mhz == awdl_freq) ++mgmt_on_awdl_ch;
+      if (std::memcmp(rf.dot11.data() + 10u, tgt.bssid.data(), 6u) == 0) {
+        const uint8_t sub = rf.dot11[0] & 0xFCu;
+        if (sub == 0x80u) ++bcn_from_ap;
+        else if (sub == 0x50u) ++presp_from_ap;
+      }
+    };
+
+    const uint64_t t_listen = ctx.bus.now_ms();
+    while (!ctx.is_fw_crashed() && ctx.bus.now_ms() - t_listen < 2000u) {
+      mon.poll(ctx, on_dual_rx, log);
+      dptx.poll_completions(ctx, {}, log);
+      ctx.bus.sleep_ms(2u);
+    }
+    std::string fault_why;
+    const bool v0_fault = mon.consume_vdev_fault(fault_why);
+    sta.sta_leave();
+
+    char tb[256];
+    std::snprintf(tb, sizeof(tb),
+                  "radio: dual-probe: [%s] vdev1_ch=%u(%s) vdev0_ch=%u preq=%d awdl_tx=%d(st=%d) "
+                  "ap_bcn=%u ap_presp=%u rx_sta_ch=%u rx_awdl_ch=%u v0_fault=%d%s",
+                  tgt.label, tgt.ch, tgt.real_ap ? "real-AP" : "synth", awdl_channel,
+                  preq_rc, awdl_tx_ok ? 1 : 0, awdl_tx_st, bcn_from_ap, presp_from_ap,
+                  mgmt_on_sta_ch, mgmt_on_awdl_ch, v0_fault ? 1 : 0,
+                  v0_fault ? ("(" + fault_why + ")").c_str() : "");
+    emit(log, tb);
+    if (ctx.is_fw_crashed() || v0_fault) {
+      all_ok = false;
+      if (ctx.is_fw_crashed()) {
+        error = std::string("firmware crashed after dual-VDEV ") + tgt.label + ctx.diag_suffix();
+        return false;
+      }
+    }
+  }
+
+  dptx.teardown(ctx, log, [&]() { mon.poll(ctx, {}, log); });
+  mon.teardown(ctx, log);
+  emit(log, std::string("radio: dual-probe: RESULT=") + (all_ok ? "PASS" : "WARN"));
+  return all_ok;
 }
 
 } // namespace qca

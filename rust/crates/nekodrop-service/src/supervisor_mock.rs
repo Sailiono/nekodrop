@@ -3499,8 +3499,10 @@ fn qca_wcn7850_board_guard_and_multi_adapter_isolation() {
                 vendor_inf: r"C:\Windows\INF\oem28.inf".into(),
             },
         ]));
+        let mut cfg = ServiceConfig::default();
+        cfg.mode = NetMode::OnDemand;
         let sup = Supervisor::with_backend(
-            ServiceConfig::default(),
+            cfg,
             &RadioPluginHost::default(),
             hw.clone(),
         );
@@ -3552,8 +3554,10 @@ fn qca_wcn7850_board_guard_and_multi_adapter_isolation() {
                 vendor_inf: r"C:\Windows\INF\oem28.inf".into(),
             },
         ]));
+        let mut cfg = ServiceConfig::default();
+        cfg.mode = NetMode::OnDemand;
         let sup = Supervisor::with_backend(
-            ServiceConfig::default(),
+            cfg,
             &RadioPluginHost::default(),
             hw.clone(),
         );
@@ -3589,8 +3593,10 @@ fn qca_wcn7850_board_guard_and_multi_adapter_isolation() {
                 vendor_inf: r"C:\Windows\INF\oem28.inf".into(),
             },
         ]));
+        let mut cfg = ServiceConfig::default();
+        cfg.mode = NetMode::OnDemand;
         let sup = Supervisor::with_backend(
-            ServiceConfig::default(),
+            cfg,
             &RadioPluginHost::default(),
             hw.clone(),
         );
@@ -3637,6 +3643,28 @@ fn qca_wcn7850_board_guard_and_multi_adapter_isolation() {
             assert!(!inner.rt.bind_attempted);
         }
     }
+}
+
+#[cfg_attr(test, test)]
+fn qca_wcn7850_concurrent_mode_joins_wifi_and_skips_mac_rotation() {
+    let (s, h, t) = setup(ServiceConfig::default(), ChipKind::QcaWcn7850);
+    h.state().current = Some(WlanNetwork {
+        ssid: "Home24".into(),
+        channel: 6,
+        security: "WPA2-Personal".into(),
+        passphrase: Some("password123".into()),
+        ..Default::default()
+    });
+    boot(&s, &h, t);
+    assert_eq!(s.snapshot()["effectiveMode"], "concurrent");
+    assert_eq!(s.snapshot()["concurrentSupported"], true);
+    assert!(h.state().proxy);
+    assert!(
+        h.state().ops.iter().any(|op| op == "awdld -R"),
+        "concurrent WCN7850 must pass -R to skip periodic MAC rotation: {:?}",
+        h.state().ops
+    );
+    assert!(!s.snapshot()["stationTapId"].is_null());
 }
 
 #[cfg_attr(test, test)]
